@@ -50,6 +50,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.emi.tuyeasie.data.CameraOnvifRepository
 import com.emi.tuyeasie.data.IntegrationStatus
+import com.emi.tuyeasie.hass.IntegrationStore
 import com.emi.tuyeasie.ui.theme.LocalHaBar
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -210,33 +211,47 @@ private fun MissingRecommendationRow(state: OnboardingUiState, viewModel: Onboar
     }
 }
 
-/** Offers to install missing Tuya integrations through HACS, or explains how to get HACS first. */
+/** Offers to install missing Tuya integrations through Marketplace or HACS, or explains how to get HACS first. */
 @Composable
 fun InstallIntegrationsDialog(state: OnboardingUiState, viewModel: OnboardingViewModel) {
     val offer = state.installOffer ?: return
     val uriHandler = LocalUriHandler.current
     val names = offer.keys.joinToString(" and ") { checkNotNull(TUYA_INTEGRATION_LABELS[it]) { "No label for $it" } }
     val installing = state.installProgress != null
+    val store = offer.store
     AlertDialog(
         onDismissRequest = { if (!installing) viewModel.dismissInstallOffer() },
         title = { Text("Install $names?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (offer.hacsInstalled) {
-                    Text("Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
-                        "Tuyeasie can install them through HACS. Home Assistant then restarts, which takes it offline for a minute or two.")
-                } else {
-                    Text("Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
-                        "Installing them needs HACS, which isn't set up in your Home Assistant. Set up HACS, then connect again.")
+                when (store) {
+                    IntegrationStore.MARKETPLACE -> Text(
+                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
+                            "Tuyeasie can install them through Home Assistant Marketplace. If Home Assistant needs a restart to load them, it will be offline for a minute or two."
+                    )
+                    IntegrationStore.HACS -> Text(
+                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
+                            "Tuyeasie can install them through HACS. Home Assistant then restarts, which takes it offline for a minute or two."
+                    )
+                    null -> Text(
+                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
+                            "Installing them needs Home Assistant Marketplace (2026.11+) or HACS, neither of which is set up in your Home Assistant."
+                    )
                 }
                 state.installProgress?.let { StatusLine(it, busy = true) }
                 state.installError?.let { InlineError(it) }
             }
         },
         confirmButton = {
-            if (offer.hacsInstalled) TextButton(onClick = viewModel::confirmInstall, enabled = !installing) {
-                Text(if (state.installError != null) "Try again" else "Install and restart")
-            } else TextButton(onClick = { uriHandler.openUri(HACS_SETUP_URL) }) { Text("HACS guide") }
+            when (store) {
+                IntegrationStore.MARKETPLACE -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing) {
+                    Text(if (state.installError != null) "Try again" else "Install")
+                }
+                IntegrationStore.HACS -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing) {
+                    Text(if (state.installError != null) "Try again" else "Install and restart")
+                }
+                null -> TextButton(onClick = { uriHandler.openUri(HACS_SETUP_URL) }) { Text("HACS guide") }
+            }
         },
         dismissButton = { TextButton(onClick = viewModel::dismissInstallOffer, enabled = !installing) { Text("Not now") } }
     )

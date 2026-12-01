@@ -41,6 +41,12 @@ enum class HomeAssistantError {
 /** Tuya Local's answer for one device: a profile matched, none did, or Home Assistant could not reach the device. */
 enum class TuyaLocalProbe { MATCH, NO_MATCH, UNREACHABLE }
 
+/** Store Home Assistant uses to install custom integrations: the built-in Marketplace (HA 2026.11+) or legacy HACS. */
+enum class IntegrationStore(val label: String) {
+    MARKETPLACE("Marketplace"),
+    HACS("HACS")
+}
+
 class HomeAssistantException(
     val error: HomeAssistantError,
     val publicMessage: String,
@@ -198,35 +204,74 @@ class HomeAssistantClient(
         }
     }
 
-    /** Whether HACS is set up and running, which is what installing custom integrations goes through. */
-    fun hacsInstalled(): Boolean = withVerifiedSession { session ->
-        configEntries(session).any { it.getString("domain") == "hacs" && it.getString("state") == "loaded" }
+    /** Which custom-integration store is loaded in Home Assistant, or null if neither Marketplace nor HACS is. */
+    fun integrationStore(): IntegrationStore? = withVerifiedSession { session ->
+        val loaded = configEntries(session)
+            .filter { it.getString("state") == "loaded" }
+            .mapNotNull { it.getString("domain") }
+            .toSet()
+        when {
+            "marketplace" in loaded -> IntegrationStore.MARKETPLACE
+            "hacs" in loaded -> IntegrationStore.HACS
+            else -> null
+        }
     }
 
     /**
-     * Downloads each integration through HACS, adding its GitHub repository as a custom one first since neither is
-     * in the HACS default store. Home Assistant only loads them after a restart.
+     * Installs each integration through Home Assistant's Marketplace or legacy HACS. Returns whether Home Assistant
+     * still needs a restart for every installed handler to become available.
      */
-    fun installWithHacs(keys: List<String>) = withVerifiedSession { session ->
+    fun installIntegrations(store: IntegrationStore, keys: List<String>): Boolean {
+        withVerifiedSession { session ->
+            when (store) {
+                IntegrationStore.MARKETPLACE -> installWithMarketplace(session, keys)
+                IntegrationStore.HACS -> installWithHacs(session, keys)
+            }
+        }
+        return store == IntegrationStore.HACS || !availableFlowHandlers().containsAll(keys)
+    }
+
+    private fun installWithMarketplace(session: WebSocketSession, keys: List<String>) {
+        val info = session.callCommand("marketplace/info").getJSONObject("result")
+            ?: throw invalidResponse("Home Assistant Marketplace returned no info.")
+        if (!info.getBooleanValue("warning_accepted")) {
+            session.callCommand("marketplace/warning/accept")
+        }
         for (key in keys) {
-            val repository = checkNotNull(HACS_REPOSITORIES[key]) { "No HACS repository is known for $key" }
-            val listed = hacsRepository(session, repository) ?: run {
+            val repository = checkNotNull(STORE_REPOSITORIES[key]) { "No Marketplace repository is known for $key" }
+            val listed = storeRepository(session, "marketplace/repositories/list", repository) ?: run {
+                session.callCommand("marketplace/repositories/add", mapOf("repository" to repository, "category" to "integration"))
+                storeRepository(session, "marketplace/repositories/list", repository) ?: throw HomeAssistantException(
+                    HomeAssistantError.SERVER_ERROR, "Marketplace could not add $repository. Check the Home Assistant logs."
+                )
+            }
+            if (listed.getBooleanValue("installed")) continue
+            val id = session.nextCommandId()
+            session.send(mapOf("id" to id, "type" to "marketplace/repository/install", "repository" to listed.getString("id")))
+            session.awaitResult(id, STORE_DOWNLOAD_TIMEOUT_SECONDS)
+        }
+    }
+
+    private fun installWithHacs(session: WebSocketSession, keys: List<String>) {
+        for (key in keys) {
+            val repository = checkNotNull(STORE_REPOSITORIES[key]) { "No HACS repository is known for $key" }
+            val listed = storeRepository(session, "hacs/repositories/list", repository) ?: run {
                 session.callCommand("hacs/repositories/add", mapOf("repository" to repository, "category" to "integration"))
                 // HACS reports a failed add as an event, not an error, so the repository's absence is the failure signal.
-                hacsRepository(session, repository) ?: throw HomeAssistantException(
+                storeRepository(session, "hacs/repositories/list", repository) ?: throw HomeAssistantException(
                     HomeAssistantError.SERVER_ERROR, "HACS could not add $repository. Check the HACS log in Home Assistant."
                 )
             }
             if (listed.getBooleanValue("installed")) continue
             val id = session.nextCommandId()
             session.send(mapOf("id" to id, "type" to "hacs/repository/download", "repository" to listed.getString("id")))
-            session.awaitResult(id, HACS_DOWNLOAD_TIMEOUT_SECONDS)
+            session.awaitResult(id, STORE_DOWNLOAD_TIMEOUT_SECONDS)
         }
     }
 
-    private fun hacsRepository(session: WebSocketSession, fullName: String): JSONObject? {
-        val repositories = session.callCommand("hacs/repositories/list", mapOf("categories" to listOf("integration"))).getJSONArray("result")
-            ?: throw invalidResponse("HACS returned no repository list.")
+    private fun storeRepository(session: WebSocketSession, listCommand: String, fullName: String): JSONObject? {
+        val repositories = session.callCommand(listCommand, mapOf("categories" to listOf("integration"))).getJSONArray("result")
+            ?: throw invalidResponse("Home Assistant returned no repository list.")
         return (0 until repositories.size).map { repositories.getJSONObject(it) }
             .firstOrNull { it.getString("full_name").equals(fullName, ignoreCase = true) }
     }
@@ -1099,8 +1144,8 @@ class HomeAssistantClient(
                 val message = nextJson(timeoutSeconds)
                 if (message.getString("type") == "result" && message.getLongValue("id") == id) {
                     if (!message.getBooleanValue("success")) {
-                        val code = message.getJSONObject("error")?.getString("code")
-                        throw serverError(code)
+                        val error = message.getJSONObject("error")
+                        throw serverError(error?.getString("code"), error?.getString("message"))
                     }
                     return message
                 }
@@ -1179,10 +1224,10 @@ class HomeAssistantClient(
         const val RECONNECT_WINDOW_SECONDS = 15L
         const val RECONNECT_DELAY_MILLIS = 500L
         const val POLL_INTERVAL_MILLIS = 1000L
-        const val HACS_DOWNLOAD_TIMEOUT_SECONDS = 180L
+        const val STORE_DOWNLOAD_TIMEOUT_SECONDS = 180L
         const val RESTART_TIMEOUT_SECONDS = 300L
         const val RESTART_POLL_MILLIS = 3000L
-        val HACS_REPOSITORIES = mapOf(
+        val STORE_REPOSITORIES = mapOf(
             IntegrationKeys.TUYA_LOCAL to "make-all/tuya-local",
             IntegrationKeys.LOCAL_TUYA to "xZetsubou/hass-localtuya"
         )
@@ -1376,10 +1421,14 @@ internal object HomeAssistantProtocol {
     private val SUPPORTED_PROTOCOL_VERSION = Regex("3\\.\\d+")
 }
 
-internal fun serverError(code: String?): HomeAssistantException = when (code) {
+internal fun serverError(code: String?, message: String? = null): HomeAssistantException = when (code) {
     "unauthorized", "auth_invalid" -> HomeAssistantException(HomeAssistantError.UNAUTHORIZED, "Home Assistant rejected the request as unauthorized.")
     "invalid_format" -> HomeAssistantException(HomeAssistantError.INVALID_FORMAT, "Home Assistant rejected the request format.")
-    else -> HomeAssistantException(HomeAssistantError.SERVER_ERROR, "Home Assistant could not complete the request (${code ?: "no error code"}).")
+    else -> HomeAssistantException(
+        HomeAssistantError.SERVER_ERROR,
+        message?.takeIf { it.isNotBlank() }
+            ?: "Home Assistant could not complete the request (${code ?: "no error code"})."
+    )
 }
 
 private fun invalidResponse(message: String) = HomeAssistantException(

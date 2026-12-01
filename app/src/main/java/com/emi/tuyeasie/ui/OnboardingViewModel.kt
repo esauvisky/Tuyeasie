@@ -55,6 +55,7 @@ import com.emi.tuyeasie.hass.HomeAssistantClient
 import com.emi.tuyeasie.hass.HomeAssistantError
 import com.emi.tuyeasie.hass.HomeAssistantException
 import com.emi.tuyeasie.hass.HomeAssistantProtocol
+import com.emi.tuyeasie.hass.IntegrationStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -150,8 +151,8 @@ data class OnboardingUiState(
             onvifStatus == OnvifStatus.CONFIGURING || integrationOptions.any { it.status == IntegrationStatus.ADDING }
 }
 
-/** Tuya integrations Home Assistant lacks, and whether HACS is there to install them. */
-data class InstallOffer(val keys: List<String>, val hacsInstalled: Boolean)
+/** Tuya integrations Home Assistant lacks, and the store available to install them (or null if none). */
+data class InstallOffer(val keys: List<String>, val store: IntegrationStore?)
 
 private fun OnboardingUiState.withoutDeviceState() = copy(
     tuyaRecommendation = null,
@@ -1552,17 +1553,17 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** Asks whether to install the missing Tuya integrations, after checking HACS is there to do it. */
+    /** Asks whether to install the missing Tuya integrations, after checking whether Marketplace or HACS is available. */
     fun offerInstall(keys: List<String>) {
         check(keys.isNotEmpty()) { "Nothing to install" }
         viewModelScope.launch {
-            val hacs = try {
-                withContext(Dispatchers.IO) { homeAssistantClient.hacsInstalled() }
+            val store = try {
+                withContext(Dispatchers.IO) { homeAssistantClient.integrationStore() }
             } catch (e: HomeAssistantException) {
-                update { copy(notice = "Could not check Home Assistant for HACS: ${homeAssistantMessage(e, settings)}") }
+                update { copy(notice = "Could not check Home Assistant for Marketplace or HACS: ${homeAssistantMessage(e, settings)}") }
                 return@launch
             }
-            update { copy(installOffer = InstallOffer(keys, hacs), installError = null, installProgress = null) }
+            update { copy(installOffer = InstallOffer(keys, store), installError = null, installProgress = null) }
         }
     }
 
@@ -1571,17 +1572,19 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         update { copy(installOffer = null, installError = null) }
     }
 
-    // Home Assistant only loads a newly downloaded integration after it restarts, so the install ends with one.
+    // Marketplace reloads custom_components on first install; HACS (and updates) need a restart to load.
     fun confirmInstall() {
         val offer = checkNotNull(current.installOffer) { "No install offer" }
-        check(offer.hacsInstalled) { "HACS is not installed" }
+        val store = checkNotNull(offer.store) { "Neither Marketplace nor HACS is installed" }
         val names = offer.keys.joinToString(" and ") { checkNotNull(TUYA_INTEGRATION_LABELS[it]) { "No label for $it" } }
-        update { copy(installProgress = "Downloading $names through HACS…", installError = null) }
+        update { copy(installProgress = "Installing $names through ${store.label}…", installError = null) }
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { homeAssistantClient.installWithHacs(offer.keys) }
-                update { copy(installProgress = "Restarting Home Assistant. This takes a minute or two…") }
-                withContext(Dispatchers.IO) { homeAssistantClient.restartAndAwait(offer.keys.toSet()) }
+                val needsRestart = withContext(Dispatchers.IO) { homeAssistantClient.installIntegrations(store, offer.keys) }
+                if (needsRestart) {
+                    update { copy(installProgress = "Restarting Home Assistant. This takes a minute or two…") }
+                    withContext(Dispatchers.IO) { homeAssistantClient.restartAndAwait(offer.keys.toSet()) }
+                }
             } catch (e: HomeAssistantException) {
                 update { copy(installProgress = null, installError = e.publicMessage) }
                 return@launch

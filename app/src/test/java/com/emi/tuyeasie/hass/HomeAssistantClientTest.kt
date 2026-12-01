@@ -36,6 +36,7 @@ class HomeAssistantClientTest {
         assertEquals(HomeAssistantError.UNAUTHORIZED, serverError("unauthorized").error)
         assertEquals(HomeAssistantError.INVALID_FORMAT, serverError("invalid_format").error)
         assertEquals(HomeAssistantError.SERVER_ERROR, serverError("another_error").error)
+        assertEquals("Connect a GitHub account to the Marketplace first.", serverError("github_not_connected", "Connect a GitHub account to the Marketplace first.").publicMessage)
     }
 
     @Test
