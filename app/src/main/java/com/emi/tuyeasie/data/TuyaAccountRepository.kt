@@ -29,7 +29,6 @@ data class TuyaManagedDevice(
     val name: String,
     val productId: String,
     val homeName: String,
-    val iconUrl: String?,
     val capabilities: DeviceCapabilities,
     val activated: ActivatedDevice
 )
@@ -134,7 +133,6 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                     name = name,
                     productId = productId,
                     homeName = home.name,
-                    iconUrl = it.iconUrl,
                     capabilities = deviceCapabilities(it),
                     activated = ActivatedDevice(
                         deviceId = deviceId,
@@ -143,7 +141,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                         productId = productId,
                         // Home-list beans leave `category` empty; `deviceCategory` carries the code (e.g. "sp").
                         category = it.deviceCategory,
-                        ip = it.ip
+                        ip = it.ip,
+                        iconUrl = it.iconUrl
                     )
                 )
             }

@@ -19,6 +19,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -125,14 +130,22 @@ fun EntityIcon(icon: ImageVector, tone: RowTone, imageUrl: String? = null, busy:
         RowTone.OK -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.tertiary
         RowTone.FAILED -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.error
     }
+    // Tuya's product images are photos on a white ground, so they sit on a white rounded tile instead of a tinted
+    // circle. Without one, or when it fails to load offline, the icon takes the tinted circle.
+    var imageFailed by remember(imageUrl) { mutableStateOf(false) }
     Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-        Box(
-            Modifier.size(40.dp).clip(CircleShape).background(bg),
-            contentAlignment = Alignment.Center
-        ) {
-            if (imageUrl != null) {
-                AsyncImage(model = imageUrl, contentDescription = null, modifier = Modifier.size(28.dp))
-            } else {
+        if (imageUrl != null && !imageFailed) {
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(Color.White), contentAlignment = Alignment.Center) {
+                AsyncImage(
+                    model = imageUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    onError = { imageFailed = true },
+                    modifier = Modifier.fillMaxSize().padding(3.dp)
+                )
+            }
+        } else {
+            Box(Modifier.size(40.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
                 Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(22.dp))
             }
         }

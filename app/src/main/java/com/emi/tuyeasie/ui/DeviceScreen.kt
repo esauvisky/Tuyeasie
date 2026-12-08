@@ -3,6 +3,23 @@ package com.emi.tuyeasie.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.text.format.DateUtils
+import android.os.Build
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.style.TextAlign
+import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,16 +38,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -50,12 +69,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.emi.tuyeasie.data.CameraOnvifRepository
 import com.emi.tuyeasie.data.IntegrationKeys
@@ -64,16 +85,15 @@ import com.emi.tuyeasie.data.TuyaLocalProfileOption
 import com.emi.tuyeasie.hass.IntegrationStore
 import com.emi.tuyeasie.ui.theme.LocalHaBar
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun DeviceScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpenSettings: () -> Unit, onRename: (String, Boolean) -> Unit, onUnpair: () -> Unit) {
     val device = checkNotNull(state.activatedDevice) { "Device screen without a device" }
-    val busy = state.renaming || state.removingIntegrations.isNotEmpty() || state.activationStatus == ActivationStatus.ACTIVATING || state.onvifStatus == OnvifStatus.CONFIGURING ||
-        state.integrationOptions.any { it.status == IntegrationStatus.ADDING }
     val bar = LocalHaBar.current
     var menuOpen by remember { mutableStateOf(false) }
     var renameOpen by remember { mutableStateOf(false) }
     var dataPointsOpen by rememberSaveable(device.deviceId) { mutableStateOf(false) }
+    var networkOpen by rememberSaveable(device.deviceId) { mutableStateOf(false) }
     if (dataPointsOpen) {
         DataPointsScreen(state, viewModel) {
             dataPointsOpen = false
@@ -81,7 +101,14 @@ fun DeviceScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpe
         }
         return
     }
-    BackHandler { if (!busy) viewModel.closeDeviceScreen() }
+    if (networkOpen) {
+        NetworkDetailsScreen(state, viewModel) { networkOpen = false }
+        return
+    }
+    val scope = rememberCoroutineScope()
+    val homeAssistantCard = remember { BringIntoViewRequester() }
+    // Leaving never waits: discovery stops, and a running change finishes in the background.
+    BackHandler(onBack = viewModel::closeDeviceScreen)
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -89,37 +116,176 @@ fun DeviceScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpe
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = bar.container, titleContentColor = bar.content,
                     navigationIconContentColor = bar.content, actionIconContentColor = bar.content),
                 navigationIcon = {
-                    IconButton(onClick = viewModel::closeDeviceScreen, enabled = !busy) {
+                    IconButton(onClick = viewModel::closeDeviceScreen) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
                     }
                 },
-                title = { Text(device.name) },
+                // The name lives in the header below, beside the device's own image.
+                title = {},
                 actions = {
-                    IconButton(onClick = viewModel::refreshDevice, enabled = !busy && state.scanStatus == ScanStatus.IDLE) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = "Find the device again and check it is online")
+                    val idle = state.scanStatus == ScanStatus.IDLE
+                    IconButton(onClick = { viewModel.rescanNetwork() }, enabled = idle) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Find the device and its services again")
                     }
                     Box {
-                    IconButton(onClick = { menuOpen = true }, enabled = !busy) {
-                        Icon(Icons.Outlined.MoreVert, contentDescription = "More for ${device.name}")
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "More for ${device.name}")
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text("Rename") }, enabled = state.mutation == null, onClick = { menuOpen = false; renameOpen = true })
+                            DropdownMenuItem(
+                                text = { Text("Unpair", color = if (state.mutation == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) },
+                                enabled = state.mutation == null,
+                                onClick = { menuOpen = false; onUnpair() }
+                            )
+                        }
                     }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; renameOpen = true })
-                        DropdownMenuItem(text = { Text("Unpair", color = MaterialTheme.colorScheme.error) }, onClick = { menuOpen = false; onUnpair() })
-                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (state.scanStatus == ScanStatus.SCANNING) {
+                val fraction = state.scanFraction
+                if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                DeviceHeader(
+                    state,
+                    viewModel,
+                    onOpenSettings = onOpenSettings,
+                    onShowHomeAssistant = { scope.launch { homeAssistantCard.bringIntoView() } },
+                    onOpenNetwork = { networkOpen = true }
+                )
+                state.scanError?.let { InlineError(it) }
+                HomeAssistantIntegrationsCard(state, viewModel, onOpenSettings, Modifier.bringIntoViewRequester(homeAssistantCard))
+                DeviceDetailsCard(state, onOpenDataPoints = { dataPointsOpen = true }, onOpenNetwork = { networkOpen = true })
+            }
+        }
+    }
+    if (renameOpen) RenameDialog(device.name, state.integrationOptions.any { it.entryId != null }, onRename) { renameOpen = false }
+}
+
+/**
+ * Answers "is it working?" before anything else: the device's own image, its name and address, and three status chips.
+ * Each chip leads to what it summarises, so it never only repeats the rows below.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeviceHeader(
+    state: OnboardingUiState,
+    viewModel: OnboardingViewModel,
+    onOpenSettings: () -> Unit,
+    onShowHomeAssistant: () -> Unit,
+    onOpenNetwork: () -> Unit
+) {
+    val device = checkNotNull(state.activatedDevice) { "Device header without a device" }
+    val report = state.networkReport
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        // Tuya's product images are photos on a white ground, so they sit on a white rounded tile instead of being cut
+        // into a circle. Without one, or offline, the category icon takes the same tile in the theme's colors.
+        var imageFailed by remember(device.iconUrl) { mutableStateOf(false) }
+        val tile = Modifier.size(88.dp).clip(RoundedCornerShape(20.dp))
+        if (device.iconUrl != null && !imageFailed) {
+            Box(tile.background(Color.White), contentAlignment = Alignment.Center) {
+                AsyncImage(
+                    model = device.iconUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    onError = { imageFailed = true },
+                    modifier = Modifier.fillMaxSize().padding(6.dp)
+                )
+            }
+        } else {
+            Box(tile.background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+                Icon(categoryIcon(device.category), contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
+            }
+        }
+        Text(device.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp), textAlign = TextAlign.Center)
+        Text(
+            listOfNotNull(report?.ip ?: "No LAN address yet", report?.protocolVersion?.let { "Tuya $it" }).joinToString(" · "),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            Modifier.padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+        ) {
+            when {
+                state.scanStatus == ScanStatus.SCANNING -> StatusChip("Checking…", ChipTone.NEUTRAL, onOpenNetwork)
+                state.online == true -> StatusChip("Online", ChipTone.OK, onOpenNetwork)
+                state.online == false -> StatusChip("Offline", ChipTone.FAILED, onOpenNetwork)
+                else -> StatusChip("Not checked", ChipTone.NEUTRAL, onOpenNetwork)
+            }
+            val added = state.integrationOptions.count { it.status == IntegrationStatus.ADDED }
+            when {
+                !state.settings.homeAssistantConfigured -> StatusChip("Set up Home Assistant", ChipTone.NEUTRAL, onOpenSettings)
+                added == 0 -> StatusChip("Not in Home Assistant", ChipTone.NEUTRAL, onShowHomeAssistant)
+                else -> StatusChip("In Home Assistant ($added)", ChipTone.OK, onShowHomeAssistant)
+            }
+            if (device.localKey.isBlank()) StatusChip("No local key", ChipTone.FAILED, onOpenNetwork)
+            else StatusChip("Local key", ChipTone.OK) {
+                clipboard.setPrimaryClip(sensitiveClip("Tuya local key", device.localKey))
+                // Android 13 and later confirm a copy on their own.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) viewModel.notify("Local key copied")
+            }
+        }
+    }
+}
+
+private enum class ChipTone { NEUTRAL, OK, FAILED }
+
+@Composable
+private fun StatusChip(label: String, tone: ChipTone, onClick: () -> Unit) {
+    val colors = when (tone) {
+        ChipTone.NEUTRAL -> AssistChipDefaults.assistChipColors()
+        ChipTone.OK -> AssistChipDefaults.assistChipColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer, labelColor = MaterialTheme.colorScheme.onTertiaryContainer
+        )
+        ChipTone.FAILED -> AssistChipDefaults.assistChipColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer, labelColor = MaterialTheme.colorScheme.onErrorContainer
+        )
+    }
+    AssistChip(
+        onClick = onClick,
+        label = { Text(label) },
+        colors = colors,
+        border = if (tone == ChipTone.NEUTRAL) AssistChipDefaults.assistChipBorder(enabled = true) else null
+    )
+}
+
+/** Ports, identifiers and camera settings: one step below the page, for when something needs checking by hand. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NetworkDetailsScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, onBack: () -> Unit) {
+    val device = checkNotNull(state.activatedDevice) { "Network details without a device" }
+    val bar = LocalHaBar.current
+    BackHandler(onBack = onBack)
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = bar.container, titleContentColor = bar.content,
+                    navigationIconContentColor = bar.content, actionIconContentColor = bar.content),
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back") } },
+                title = {
+                    Column {
+                        Text("Network and advanced", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(device.name, style = MaterialTheme.typography.bodySmall, color = bar.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             )
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            AddressCard(state)
-            HomeAssistantIntegrationsCard(state, viewModel, onOpenSettings)
             NetworkCard(state, viewModel)
-            DataPointsLink(state) { dataPointsOpen = true }
-            AdvancedCard(state, viewModel)
+            IdentifiersCard(state, viewModel)
+            CameraCard(state, viewModel)
         }
     }
-    if (renameOpen) RenameDialog(device.name, state.integrationOptions.any { it.entryId != null }, onRename) { renameOpen = false }
 }
 
 @Composable
@@ -145,12 +311,16 @@ private fun RenameDialog(current: String, inHomeAssistant: Boolean, onRename: (S
 }
 
 @Composable
-private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpenSettings: () -> Unit) {
+private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpenSettings: () -> Unit, modifier: Modifier) {
+    val device = checkNotNull(state.activatedDevice) { "Home Assistant card without a device" }
     val uriHandler = LocalUriHandler.current
     var removing by remember { mutableStateOf<String?>(null) }
     var pickingProfile by remember { mutableStateOf(false) }
     val tuyaLocalProfiles = state.networkReport?.tuyaLocalProfiles.orEmpty()
-    HaCard(title = "Home Assistant") {
+    val mutation = state.mutation
+    // One change at a time: while any runs, every other change on this screen waits for it.
+    val changeLocked = mutation != null
+    HaCard(title = "Home Assistant", modifier = modifier) {
         if (!state.settings.homeAssistantConfigured) {
             EntityRow(icon = { EntityIcon(Icons.Outlined.Home, RowTone.NEUTRAL) }, title = "Not set up", state = "Add a URL and token to add this device") {
                 CardAction("Settings", onOpenSettings)
@@ -162,47 +332,63 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 CardAction("Settings", onOpenSettings)
             }
         }
-        if (state.integrationOptions.isEmpty() && state.scanStatus == ScanStatus.IDLE) CardText("Nothing on this device can be added to Home Assistant.")
-        state.integrationOptions.forEach { option ->
-            val tone = when (option.status) {
-                IntegrationStatus.ADDED -> RowTone.OK
-                IntegrationStatus.ADDING -> RowTone.WORKING
-                IntegrationStatus.FAILED -> RowTone.FAILED
-                IntegrationStatus.AVAILABLE -> RowTone.NEUTRAL
-            }
-            val beingRemoved = option.key in state.removingIntegrations
-            val recommended = option.status == IntegrationStatus.AVAILABLE && option.key == state.tuyaRecommendation?.key
-            EntityRow(
-                icon = { EntityIcon(categoryIcon(state.activatedDevice?.category), tone, busy = beingRemoved || option.status == IntegrationStatus.ADDING) },
-                title = if (recommended) "${option.label} (Recommended)" else option.label,
-                state = when {
-                    beingRemoved -> "Removing…"
-                    // Only the Tuya protocol steps report progress; every other add is a single request.
-                    option.status == IntegrationStatus.ADDING -> state.integrationProgress[option.key] ?: "Adding…"
-                    option.status == IntegrationStatus.ADDED -> option.profile?.let { "Added · ${it.label}" } ?: "Added to Home Assistant"
-                    option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
-                    recommended -> checkNotNull(state.tuyaRecommendation).reason
-                    else -> "Not added"
-                },
-                tone = tone,
-                onLongClick = if (option.status == IntegrationStatus.ADDED && !beingRemoved) { { removing = option.key } } else null
-            ) {
-                if (!beingRemoved) when (option.status) {
-                    IntegrationStatus.ADDED -> {
-                        if (option.key == IntegrationKeys.TUYA_LOCAL && tuyaLocalProfiles.size > 1) {
-                            CardAction("Profile", { pickingProfile = true })
+        // A change that belongs to no row here: a rename, an ONVIF password, or a change still finishing on another device.
+        if (mutation != null && (mutation.deviceId != device.deviceId || mutation.integrationKey == null)) {
+            StatusLine(if (mutation.deviceId == device.deviceId) mutation.progress else "Finishing a change on another device…", busy = true)
+        }
+        val scanning = state.scanStatus == ScanStatus.SCANNING
+        if (state.integrationOptions.isEmpty()) {
+            if (scanning) {
+                EntityRow(
+                    icon = { EntityIcon(categoryIcon(device.category), RowTone.WORKING, busy = true) },
+                    title = "Looking for integrations",
+                    state = "Rows appear as each service is confirmed",
+                    tone = RowTone.WORKING
+                )
+            } else CardText("Nothing on this device can be added to Home Assistant.")
+        }
+        val recommendedKey = state.tuyaRecommendation?.key
+        state.integrationOptions
+            .sortedByDescending { it.status == IntegrationStatus.AVAILABLE && it.key == recommendedKey }
+            .forEach { option ->
+                val running = state.mutationFor(device.deviceId, option.key)
+                val tone = when {
+                    running != null -> RowTone.WORKING
+                    option.status == IntegrationStatus.ADDED -> RowTone.OK
+                    option.status == IntegrationStatus.FAILED -> RowTone.FAILED
+                    else -> RowTone.NEUTRAL
+                }
+                val recommended = option.status == IntegrationStatus.AVAILABLE && option.key == recommendedKey
+                EntityRow(
+                    icon = { EntityIcon(categoryIcon(device.category), tone, busy = running != null) },
+                    title = if (recommended) "${option.label} (Recommended)" else option.label,
+                    state = when {
+                        running != null -> running.progress
+                        option.status == IntegrationStatus.ADDED -> option.profile?.let { "Added · ${it.label}" } ?: "Added to Home Assistant"
+                        option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
+                        sharesTuyaConnection(option.key, state) != null ->
+                            "Not added · ${sharesTuyaConnection(option.key, state)} already holds this device's only local connection"
+                        recommended -> checkNotNull(state.tuyaRecommendation).reason
+                        else -> "Not added"
+                    },
+                    tone = tone,
+                    onLongClick = if (option.status == IntegrationStatus.ADDED && !changeLocked) { { removing = option.key } } else null
+                ) {
+                    if (running == null) when (option.status) {
+                        IntegrationStatus.ADDED -> {
+                            if (option.key == IntegrationKeys.TUYA_LOCAL && tuyaLocalProfiles.size > 1) {
+                                CardAction("Profile", { pickingProfile = true }, enabled = !changeLocked)
+                            }
+                            CardAction("Open", { viewModel.openIntegration(option.key, uriHandler::openUri) })
                         }
-                        CardAction("Open", { viewModel.openIntegration(option.key, uriHandler::openUri) })
+                        IntegrationStatus.AVAILABLE, IntegrationStatus.FAILED -> CardAction(
+                            "Add",
+                            { viewModel.addIntegration(option.key) },
+                            enabled = !changeLocked && canAddIntegration(option.key, state.networkReport)
+                        )
                     }
-                    IntegrationStatus.ADDING -> Unit
-                    IntegrationStatus.AVAILABLE, IntegrationStatus.FAILED -> CardAction(
-                        "Add",
-                        { viewModel.addIntegration(option.key) },
-                        enabled = canAddIntegration(option.key, state.networkReport)
-                    )
                 }
             }
-        }
         MissingRecommendationRow(state, viewModel)
         if (state.integrationOptions.any { it.status == IntegrationStatus.ADDED }) {
             Text(
@@ -214,17 +400,16 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
             )
         }
     }
-    if (state.integrationChooserVisible) IntegrationChooserDialog(state, viewModel)
     if (pickingProfile) {
         val tuyaLocal = state.integrationOptions.firstOrNull { it.key == IntegrationKeys.TUYA_LOCAL && it.status == IntegrationStatus.ADDED }
-        if (tuyaLocal != null && tuyaLocalProfiles.size > 1) {
+        if (tuyaLocal != null && tuyaLocalProfiles.size > 1 && !changeLocked) {
             val canSwitchToLocalTuya = state.integrationOptions.any {
                 it.key == IntegrationKeys.LOCAL_TUYA && it.status == IntegrationStatus.AVAILABLE
             }
             TuyaLocalProfileDialog(
                 profiles = tuyaLocalProfiles,
                 currentProfile = tuyaLocal.profile,
-                deviceName = state.activatedDevice?.name,
+                deviceName = device.name,
                 canSwitchToLocalTuya = canSwitchToLocalTuya,
                 onConfirm = { pickingProfile = false; viewModel.changeTuyaLocalProfile(it) },
                 onSwitchToLocalTuya = { pickingProfile = false; viewModel.switchTuyaLocalToLocalTuya() },
@@ -240,11 +425,23 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
             title = { Text("Remove from Home Assistant?") },
             text = { Text("${state.integrationOptions.single { it.key == key }.label} will be removed from Home Assistant. The device stays paired.") },
             confirmButton = {
-                TextButton(onClick = { removing = null; viewModel.removeIntegration(key) }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = { removing = null; viewModel.removeIntegration(key) }, enabled = !changeLocked) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                }
             },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } }
         )
     }
+}
+
+// Tuya Local and Local Tuya each hold a TCP connection, and most Tuya devices accept only one at a time.
+private fun sharesTuyaConnection(key: String, state: OnboardingUiState): String? {
+    val other = when (key) {
+        IntegrationKeys.TUYA_LOCAL -> IntegrationKeys.LOCAL_TUYA
+        IntegrationKeys.LOCAL_TUYA -> IntegrationKeys.TUYA_LOCAL
+        else -> return null
+    }
+    return state.integrationOptions.firstOrNull { it.key == other && it.status == IntegrationStatus.ADDED }?.label
 }
 
 // The better integration for this device is not installed in Home Assistant, so it has no row to add it from.
@@ -295,10 +492,10 @@ fun InstallIntegrationsDialog(state: OnboardingUiState, viewModel: OnboardingVie
         },
         confirmButton = {
             when (store) {
-                IntegrationStore.MARKETPLACE -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing) {
+                IntegrationStore.MARKETPLACE -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing && state.mutation == null) {
                     Text(if (state.installError != null) "Try again" else "Install")
                 }
-                IntegrationStore.HACS -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing) {
+                IntegrationStore.HACS -> TextButton(onClick = viewModel::confirmInstall, enabled = !installing && state.mutation == null) {
                     Text(if (state.installError != null) "Try again" else "Install and restart")
                 }
                 null -> TextButton(onClick = { uriHandler.openUri(HACS_SETUP_URL) }) { Text("HACS guide") }
@@ -321,29 +518,6 @@ private fun canAddIntegration(key: String, report: com.emi.tuyeasie.data.Network
 }
 
 private const val HACS_SETUP_URL = "https://hacs.xyz/docs/use/"
-
-@Composable
-private fun IntegrationChooserDialog(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    val selected = state.chooserSelection
-    AlertDialog(
-        onDismissRequest = viewModel::dismissIntegrationChooser,
-        title = { Text("Add to Home Assistant") },
-        text = {
-            Column {
-                state.integrationOptions.filter { it.status == IntegrationStatus.AVAILABLE }.forEach { option ->
-                    val label = if (option.key == state.tuyaRecommendation?.key) "${option.label} (recommended)" else option.label
-                    CheckRow(label, option.key in selected) { viewModel.toggleChooserOption(option.key) }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = viewModel::addChosenIntegrations, enabled = selected.isNotEmpty()) {
-                Text(if (selected.isEmpty()) "Add" else "Add ${selected.size}")
-            }
-        },
-        dismissButton = { TextButton(onClick = viewModel::dismissIntegrationChooser) { Text("Skip") } }
-    )
-}
 
 @Composable
 private fun TuyaLocalProfileDialog(
@@ -421,38 +595,18 @@ private fun TuyaLocalProfileDialog(
 }
 
 @Composable
-private fun AddressCard(state: OnboardingUiState) {
-    val report = state.networkReport ?: return
-    HaCard(title = null) {
-        EntityRow(
-            icon = { EntityIcon(Icons.Outlined.Router, RowTone.NEUTRAL) },
-            title = report.ip ?: "No LAN address found",
-            state = state.online?.let { if (it) "Online" else "Offline" },
-            tone = when (state.online) {
-                true -> RowTone.OK
-                false -> RowTone.FAILED
-                null -> RowTone.NEUTRAL
-            }
-        )
-    }
-}
-
-@Composable
 private fun NetworkCard(state: OnboardingUiState, viewModel: OnboardingViewModel) {
     val report = state.networkReport
     val scanning = state.scanStatus == ScanStatus.SCANNING
-    HaCard(title = "Network", actions = { CardAction(if (report == null) "Scan" else "Rescan", viewModel::rescanNetwork, enabled = !scanning) }) {
+    HaCard(title = "Network", actions = { CardAction("Scan all ports", { viewModel.rescanNetwork(deep = true) }, enabled = !scanning) }) {
         if (scanning) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val fraction = state.scanFraction
-                if (fraction != null) {
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+                if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Text(
                     checkNotNull(state.scanProgress) { "Scanning without progress" },
                     style = MaterialTheme.typography.bodySmall,
@@ -465,14 +619,7 @@ private fun NetworkCard(state: OnboardingUiState, viewModel: OnboardingViewModel
             if (!scanning && state.scanError == null) CardText("Not scanned yet.")
             return@HaCard
         }
-        if (!scanning) {
-            val now = System.currentTimeMillis()
-            CardText(
-                if (now - report.scannedAt < DateUtils.MINUTE_IN_MILLIS) "Ports last scanned less than a minute ago."
-                else "Ports last scanned ${DateUtils.getRelativeTimeSpanString(report.scannedAt, now, DateUtils.MINUTE_IN_MILLIS)}."
-            )
-            if (report.openPorts.isEmpty()) CardText("No open TCP ports.")
-        }
+        if (!scanning && report.openPorts.isEmpty()) CardText("No open ports.")
         report.openPorts.forEach { port ->
             EntityRow(
                 icon = { EntityIcon(Icons.Outlined.Lan, RowTone.NEUTRAL) },
@@ -484,37 +631,44 @@ private fun NetworkCard(state: OnboardingUiState, viewModel: OnboardingViewModel
 }
 
 @Composable
-private fun DataPointsLink(state: OnboardingUiState, onOpen: () -> Unit) {
-    val points = checkNotNull(state.capabilities) { "Data points without device schema" }.dataPoints
-    if (points.isEmpty()) return
-    val writable = points.count { it.writable }
+private fun DeviceDetailsCard(state: OnboardingUiState, onOpenDataPoints: () -> Unit, onOpenNetwork: () -> Unit) {
+    val points = checkNotNull(state.capabilities) { "Device details without a device schema" }.dataPoints
+    val chevron = @Composable { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
     HaCard(title = null) {
+        if (points.isNotEmpty()) {
+            val writable = points.count { it.writable }
+            EntityRow(
+                icon = { EntityIcon(Icons.Outlined.Tune, RowTone.NEUTRAL) },
+                title = "Data points",
+                state = listOfNotNull(
+                    writable.takeIf { it > 0 }?.let { "$it controls" },
+                    (points.size - writable).takeIf { it > 0 }?.let { "$it read-only" }
+                ).joinToString(" · "),
+                onClick = onOpenDataPoints
+            ) { chevron() }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        val ports = state.networkReport?.openPorts.orEmpty().size
         EntityRow(
-            icon = { EntityIcon(Icons.Outlined.Tune, RowTone.NEUTRAL) },
-            title = "Data points",
-            state = listOfNotNull(
-                writable.takeIf { it > 0 }?.let { "$it controls" },
-                (points.size - writable).takeIf { it > 0 }?.let { "$it read-only" }
+            icon = { EntityIcon(Icons.Outlined.Lan, RowTone.NEUTRAL) },
+            title = "Network and advanced",
+            state = listOf(
+                when (ports) { 0 -> "No open ports"; 1 -> "1 open port"; else -> "$ports open ports" },
+                "local key, IDs"
             ).joinToString(" · "),
-            onClick = onOpen
-        ) { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+            onClick = onOpenNetwork
+        ) { chevron() }
     }
 }
 
 @Composable
-private fun AdvancedCard(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    val device = checkNotNull(state.activatedDevice) { "Advanced section without a device" }
-    val record = state.onvifRecord
+private fun IdentifiersCard(state: OnboardingUiState, viewModel: OnboardingViewModel) {
+    val device = checkNotNull(state.activatedDevice) { "Identifiers without a device" }
     val context = LocalContext.current
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    var username by remember(device.deviceId, record?.username) { mutableStateOf(record?.username ?: CameraOnvifRepository.DEFAULT_USERNAME) }
-    var password by remember(device.deviceId, record?.password) { mutableStateOf(record?.password ?: CameraOnvifRepository.DEFAULT_PASSWORD) }
-    val info = state.networkReport?.onvif
-    val main = record?.mainUrl ?: info?.streams?.firstOrNull()?.url ?: state.networkReport?.portScanStreams?.firstOrNull()?.url
-    val sub = record?.subUrl ?: info?.streams?.getOrNull(1)?.url ?: state.networkReport?.portScanStreams?.getOrNull(1)?.url
     fun copy(label: String, value: String) = clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
-    HaCard(title = null) {
-        Disclosure("Advanced") {
+    HaCard(title = "Identifiers") {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             CopyField("Device ID", device.deviceId) { copy("Tuya device ID", device.deviceId) }
             SecretField("Local key", device.localKey, state.showLocalKey, viewModel::toggleLocalKeyVisibility) { clipboard.setPrimaryClip(sensitiveClip("Tuya local key", device.localKey)) }
             CopyField("Product ID (cloud)", device.productId) { copy("Tuya cloud product ID", device.productId) }
@@ -525,10 +679,29 @@ private fun AdvancedCard(state: OnboardingUiState, viewModel: OnboardingViewMode
             // Tuya reports an empty MAC for some devices.
             state.capabilities?.mac?.takeIf { it.isNotBlank() }?.let { CopyField("MAC address", it) { copy("MAC address", it) } }
             state.networkReport?.addressSource?.let { CopyField("Address found by", it.label) { copy("Address source", it.label) } }
-            if (info == null && record == null && state.capabilities?.tuyaOnvif != true && main == null) return@Disclosure
-            info?.let { CopyField("ONVIF service URL", it.serviceUrl) { clipboard.setPrimaryClip(ClipData.newPlainText("ONVIF service URL", it.serviceUrl)) } }
-            main?.let { CopyField("Main RTSP URL", it) { clipboard.setPrimaryClip(ClipData.newPlainText("Main RTSP URL", it)) } }
-            sub?.let { CopyField("Substream RTSP URL", it) { clipboard.setPrimaryClip(ClipData.newPlainText("Substream RTSP URL", it)) } }
+        }
+    }
+}
+
+/** ONVIF and RTSP details, shown only for a device that has or can have them. */
+@Composable
+private fun CameraCard(state: OnboardingUiState, viewModel: OnboardingViewModel) {
+    val device = checkNotNull(state.activatedDevice) { "Camera settings without a device" }
+    val record = state.onvifRecord
+    val info = state.networkReport?.onvif
+    val main = record?.mainUrl ?: info?.streams?.firstOrNull()?.url ?: state.networkReport?.portScanStreams?.firstOrNull()?.url
+    val sub = record?.subUrl ?: info?.streams?.getOrNull(1)?.url ?: state.networkReport?.portScanStreams?.getOrNull(1)?.url
+    if (info == null && record == null && state.capabilities?.tuyaOnvif != true && main == null) return
+    val context = LocalContext.current
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    fun copy(label: String, value: String) = clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+    var username by remember(device.deviceId, record?.username) { mutableStateOf(record?.username ?: CameraOnvifRepository.DEFAULT_USERNAME) }
+    var password by remember(device.deviceId, record?.password) { mutableStateOf(record?.password ?: CameraOnvifRepository.DEFAULT_PASSWORD) }
+    HaCard(title = "Camera") {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            info?.let { CopyField("ONVIF service URL", it.serviceUrl) { copy("ONVIF service URL", it.serviceUrl) } }
+            main?.let { CopyField("Main RTSP URL", it) { copy("Main RTSP URL", it) } }
+            sub?.let { CopyField("Substream RTSP URL", it) { copy("Substream RTSP URL", it) } }
             OutlinedTextField(username, { username = it }, label = { Text("ONVIF username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             PasswordInput("ONVIF password", password) { password = it }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -541,7 +714,7 @@ private fun AdvancedCard(state: OnboardingUiState, viewModel: OnboardingViewMode
                 PasswordInput("New ONVIF password", newPassword) { newPassword = it }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     CardAction("Set on camera", { viewModel.changeCameraOnvifPassword(newPassword) },
-                        enabled = newPassword.isNotBlank() && newPassword != record?.password && state.onvifStatus != OnvifStatus.CONFIGURING)
+                        enabled = newPassword.isNotBlank() && newPassword != record?.password && state.mutation == null)
                 }
             }
         }

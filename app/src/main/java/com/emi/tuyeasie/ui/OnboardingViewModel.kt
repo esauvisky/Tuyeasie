@@ -279,7 +279,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     productId = device.productId.orEmpty(),
                     // DeviceBean leaves `category` empty for cameras; `deviceCategory` carries the code (e.g. "sp").
                     category = device.deviceCategory,
-                    ip = device.ip
+                    ip = device.ip,
+                    iconUrl = device.iconUrl
                 )
                 store.saveCapabilities(device.devId, deviceCapabilities(device))
                 deviceAccount = pairingAccount

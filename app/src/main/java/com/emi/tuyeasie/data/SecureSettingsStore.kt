@@ -25,7 +25,9 @@ data class ActivatedDevice(
     val name: String,
     val productId: String,
     val category: String?,
-    val ip: String?
+    val ip: String?,
+    // Tuya's product image; null when the bean that produced this device carried none.
+    val iconUrl: String? = null
 )
 
 // Tuya's US data center, for every account Tuyeasie creates. Accounts only serve pairing and the odd
@@ -543,7 +545,6 @@ class SecureSettingsStore(context: Context) {
                 name = name,
                 productId = productId,
                 homeName = obj.getString("homeName"),
-                iconUrl = obj.optText("iconUrl"),
                 capabilities = capabilities,
                 activated = ActivatedDevice(
                     deviceId = deviceId,
@@ -551,7 +552,8 @@ class SecureSettingsStore(context: Context) {
                     name = name,
                     productId = productId,
                     category = obj.optText("category"),
-                    ip = obj.optText("ip")
+                    ip = obj.optText("ip"),
+                    iconUrl = obj.optText("iconUrl")
                 )
             )
         }
@@ -566,7 +568,7 @@ class SecureSettingsStore(context: Context) {
                 .put("name", device.name)
                 .put("productId", device.productId)
                 .put("homeName", device.homeName)
-                .put("iconUrl", device.iconUrl.orNull())
+                .put("iconUrl", device.activated.iconUrl.orNull())
                 .put("localKey", device.activated.localKey)
                 .put("category", device.activated.category.orNull())
                 .put("ip", device.activated.ip.orNull())

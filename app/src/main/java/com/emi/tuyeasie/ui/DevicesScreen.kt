@@ -67,7 +67,7 @@ fun DevicesScreen(
                             EntityIcon(
                                 categoryIcon(device.activated.category),
                                 RowTone.NEUTRAL,
-                                imageUrl = device.iconUrl,
+                                imageUrl = device.activated.iconUrl,
                                 busy = state.unpairingDeviceId == device.deviceId
                             )
                         },
