@@ -148,6 +148,7 @@ data class OnboardingUiState(
     val installError: String? = null,
     val chooserSelection: Set<String> = emptySet(),
     val manualDataPoints: Map<String, ManualDataPoint> = emptyMap(),
+    val dataPointsError: String? = null,
     val scanStatus: ScanStatus = ScanStatus.IDLE,
     val scanProgress: String? = null,
     val scanError: String? = null,
@@ -176,6 +177,7 @@ private fun OnboardingUiState.withoutDeviceState() = copy(
     removingIntegrations = emptySet(),
     online = null,
     manualDataPoints = emptyMap(),
+    dataPointsError = null,
     onvifProgress = null,
     onvifStatus = OnvifStatus.IDLE,
     onvifError = null,
@@ -985,6 +987,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 integrationOptions = options,
                 networkReport = store.loadNetworkReport(device.deviceId),
                 manualDataPoints = capabilities.dataPoints.associate { it.id to ManualDataPoint(it.id, null) },
+                dataPointsError = null,
                 onvifRecord = existing,
                 onvifStatus = if (existing?.verified == true) OnvifStatus.COMPLETE else OnvifStatus.IDLE,
                 onvifError = if (existing != null && !existing.verified) UNVERIFIED_ONVIF_MESSAGE else null,
@@ -1163,7 +1166,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             var onvifError: String? = null
             if (capabilities.tuyaOnvif && onvif == null) {
                 try {
-                    signInToCamera()
+                    signInToCamera(device.deviceId)
                     val configured = onvifRepository.configure(
                         device, knownOnvifPassword(device.deviceId), targetPassword = null,
                         onProgress = { text -> if (generation == importGeneration.get()) update { copy(activationProgress = text) } }
@@ -1470,12 +1473,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // DP commands are rejected with PERMISSION_DENIED unless the signed-in user owns the camera.
-    private suspend fun signInToCamera() {
+    // DP commands are rejected with PERMISSION_DENIED or 11002 unless the signed-in user owns and has loaded the camera.
+    private suspend fun signInToCamera(deviceId: String) {
         val account = store.loadCameraAccount()
             ?: throw CameraOnvifException("Tuya account", "No camera account is saved, so the camera's settings can't be changed.")
         try {
-            accountRepository.signIn(account)
+            sdkLock.withLock { accountRepository.ensureDeviceLoaded(account, deviceId) }
         } catch (e: TuyaSdkException) {
             throw CameraOnvifException("Tuya account", checkNotNull(e.message))
         }
@@ -1548,7 +1551,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         if (generation != importGeneration.get()) return
         val errors = mutableListOf<String>()
         val record = try {
-            signInToCamera()
+            signInToCamera(device.deviceId)
             onvifRepository.configure(
                 device,
                 existingPassword,
@@ -1777,13 +1780,15 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         val device = checkNotNull(current.activatedDevice) { "No device is open" }
         val ids = checkNotNull(current.capabilities) { "No device schema is loaded" }.dataPoints.map { it.id }
         if (ids.isEmpty()) return
+        update { copy(dataPointsError = null) }
         viewModelScope.launch {
             ids.forEach { id -> updateDataPoint(device.deviceId, id) { it.copy(reading = true, error = null) } }
             try {
                 val values = withContext(Dispatchers.IO) { readDeviceDataPoints(device, ids) }
                 ids.forEach { id -> updateDataPoint(device.deviceId, id) { it.copy(value = values[id], reading = false) } }
             } catch (e: com.emi.tuyeasie.data.TuyaSdkException) {
-                ids.forEach { id -> updateDataPoint(device.deviceId, id) { it.copy(reading = false, error = e.message) } }
+                ids.forEach { id -> updateDataPoint(device.deviceId, id) { it.copy(reading = false) } }
+                update { if (activatedDevice?.deviceId == device.deviceId) copy(dataPointsError = e.message) else this }
             }
         }
     }
@@ -1823,7 +1828,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         sdkLock.withLock {
             check(ids.isNotEmpty()) { "At least one data-point ID is required" }
             val account = checkNotNull(deviceAccount) { "No Tuya account owns this device session" }
-            accountRepository.signIn(account)
+            accountRepository.ensureDeviceLoaded(account, device.deviceId)
             val sdk = com.thingclips.smart.home.sdk.ThingHomeSdk.newDeviceInstance(device.deviceId)
             awaitDataPointResult("Read data points", sdk) { callback -> sdk.getDpList(ids, callback) }
             val values = checkNotNull(com.thingclips.smart.home.sdk.ThingHomeSdk.getDataInstance().getDeviceBean(device.deviceId)) {
@@ -1873,7 +1878,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
     private suspend fun publishDataPoint(device: ActivatedDevice, id: String, value: Any) = sdkLock.withLock {
         val account = checkNotNull(deviceAccount) { "No Tuya account owns this device session" }
-        accountRepository.signIn(account)
+        accountRepository.ensureDeviceLoaded(account, device.deviceId)
         val sdk = com.thingclips.smart.home.sdk.ThingHomeSdk.newDeviceInstance(device.deviceId)
         val payload = com.alibaba.fastjson.JSON.toJSONString(mapOf(id to value))
         awaitDataPointResult("Set data point $id", sdk) { callback -> sdk.publishDps(payload, callback) }

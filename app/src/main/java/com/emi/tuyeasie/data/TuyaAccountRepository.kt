@@ -35,7 +35,7 @@ data class TuyaManagedDevice(
 )
 
 class TuyaSdkException(val stage: String, val code: String, message: String) :
-    RuntimeException("$stage failed ($code): $message")
+    RuntimeException(if (message.isBlank()) "$stage failed ($code)" else "$stage failed ($code): $message")
 
 // Device beans from activation and home detail carry no schemaMap; the SDK's data cache holds the schema.
 fun deviceCapabilities(bean: com.thingclips.smart.sdk.bean.DeviceBean): DeviceCapabilities {
@@ -151,7 +151,7 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
     }
 
     suspend fun removeDevice(account: TuyaAccount, deviceId: String) {
-        signIn(account)
+        ensureDeviceLoaded(account, deviceId)
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.newDeviceInstance(deviceId).removeDevice(object : IResultCallback {
                 override fun onSuccess() = cont.resume(Unit)
@@ -162,7 +162,7 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
     }
 
     suspend fun renameDevice(account: TuyaAccount, deviceId: String, name: String) {
-        signIn(account)
+        ensureDeviceLoaded(account, deviceId)
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.newDeviceInstance(deviceId).renameDevice(name, object : IResultCallback {
                 override fun onSuccess() = cont.resume(Unit)
@@ -185,6 +185,16 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         }
         login(account.countryCode, account.uid, account.password, register = true)
         recordDataCenter(account)
+    }
+
+    /** Signs into `account` and loads its home detail if `deviceId` is missing from the SDK's in-memory device cache. */
+    suspend fun ensureDeviceLoaded(account: TuyaAccount, deviceId: String) {
+        signIn(account)
+        if (ThingHomeSdk.getDataInstance().getDeviceBean(deviceId) != null) return
+        for (home in homes()) {
+            homeDetail(home.homeId)
+            if (ThingHomeSdk.getDataInstance().getDeviceBean(deviceId) != null) return
+        }
     }
 
     private suspend fun logOutIfSignedIn() = withContext(NonCancellable) {

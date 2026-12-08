@@ -79,8 +79,8 @@ fun DataPointsScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, o
                 },
                 title = {
                     Column {
-                        Text("Data points")
-                        Text(device.name, style = MaterialTheme.typography.bodyMedium, color = bar.subtitle)
+                        Text("Data points", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(device.name, style = MaterialTheme.typography.bodySmall, color = bar.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
                 actions = {
@@ -95,6 +95,7 @@ fun DataPointsScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, o
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            state.dataPointsError?.let { InlineError(it) }
             val (controls, status) = points.sortedBy { it.id.toInt() }.partition { it.writable }
             if (controls.isNotEmpty()) DataPointSection("Controls", controls, state, viewModel) { editing = it }
             if (status.isNotEmpty()) DataPointSection("Status", status, state, viewModel) { editing = it }
