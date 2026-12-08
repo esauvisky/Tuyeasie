@@ -904,24 +904,28 @@ class HomeAssistantClient(
     }
 
     private fun createOnvifFlowEntry(name: String, host: String, port: Int, username: String, password: String): String {
-        val start = postFlow("/api/config/config_entries/flow", mapOf("handler" to "onvif"))
-        requireFlowStep(start, "user")
-        val flowId = start.getString("flow_id")
+        var step = postFlow("/api/config/config_entries/flow", mapOf("handler" to "onvif"))
+        requireFlowStep(step, "user")
+        val flowId = step.getString("flow_id")
             ?: throw invalidResponse("Home Assistant returned no ONVIF flow ID.")
         val flowPath = "/api/config/config_entries/flow/$flowId"
-        val form = postFlow(flowPath, mapOf("auto" to false))
-        requireFlowStep(form, "configure")
-        val result = postFlow(flowPath, HomeAssistantProtocol.onvifConfigurePayload(name, host, port, username, password))
-        if (result.getString("type") == "create_entry") {
-            return result.getJSONObject("result")?.getString("entry_id")
-                ?: throw invalidResponse("Home Assistant returned no ONVIF entry ID.")
+        try {
+            step = postFlow(flowPath, mapOf("auto" to false))
+            requireFlowStep(step, "configure")
+            step = postFlow(flowPath, HomeAssistantProtocol.onvifConfigurePayload(step, name, host, port, username, password))
+            if (step.getString("type") == "create_entry") {
+                return step.getJSONObject("result")?.getString("entry_id")
+                    ?: throw invalidResponse("Home Assistant returned no ONVIF entry ID.")
+            }
+            // The device's MAC or serial already has an entry; the flow moved that entry to this host and port.
+            if (step.getString("type") == "abort" && step.getString("reason") == "already_configured") {
+                return findOnvifEntryId(host, port)
+                    ?: throw invalidResponse("Home Assistant reported the ONVIF device as configured, but no entry uses $host:$port.")
+            }
+            throw HomeAssistantProtocol.onvifFlowFailure(step)
+        } finally {
+            if (step.getString("type") == "form") httpRequest("DELETE", flowPath, null)
         }
-        // The device's MAC or serial already has an entry; the flow moved that entry to this host and port.
-        if (result.getString("type") == "abort" && result.getString("reason") == "already_configured") {
-            return findOnvifEntryId(host, port)
-                ?: throw invalidResponse("Home Assistant reported the ONVIF device as configured, but no entry uses $host:$port.")
-        }
-        throw HomeAssistantProtocol.onvifFlowFailure(result)
     }
 
     private fun requireFlowStep(response: JSONObject, stepId: String) {
@@ -990,9 +994,11 @@ class HomeAssistantClient(
             client.newCall(builder.build()).execute().use { response ->
                 if (response.code == 401) throw serverError("unauthorized")
                 if (response.code != 200 && response.code != 201) {
+                    val detail = response.body?.string()?.trim()?.take(200)?.takeIf { it.isNotEmpty() }
                     throw HomeAssistantException(
                         HomeAssistantError.SERVER_ERROR,
-                        "Home Assistant returned HTTP ${response.code} for $method $path."
+                        if (detail != null) "Home Assistant returned HTTP ${response.code} for $method $path: $detail"
+                        else "Home Assistant returned HTTP ${response.code} for $method $path."
                     )
                 }
                 return response.body?.string()
@@ -1431,6 +1437,21 @@ internal object HomeAssistantProtocol {
         "username" to username,
         "password" to password
     )
+
+    // Home Assistant 2026 removed "name" from the ONVIF configure form schema; omit it when the form doesn't ask for it.
+    fun onvifConfigurePayload(
+        form: JSONObject,
+        name: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String
+    ): Map<String, Any?> {
+        val fields = form.getJSONArray("data_schema")
+            ?.let { schema -> (0 until schema.size).mapNotNull { schema.getJSONObject(it)?.getString("name") }.toSet() }
+        val payload = onvifConfigurePayload(name, host, port, username, password)
+        return if (fields != null && "name" !in fields) payload - "name" else payload
+    }
 
     fun onvifReconfigureAddress(form: JSONObject): Pair<String, Int> {
         val schema = form.getJSONArray("data_schema")

@@ -173,4 +173,35 @@ class HomeAssistantClientTest {
         assertEquals(listOf("3.5", "3.52"), HomeAssistantProtocol.tuyaLocalVersions("3.5", cycle))
         assertEquals(listOf("3.1"), HomeAssistantProtocol.tuyaLocalVersions("3.1", cycle))
     }
+    @Test
+    fun omitsNameFromOnvifConfigurePayloadWhenSchemaDropsIt() {
+        val ha2026Form = JSON.parseObject(
+            """
+            {"type":"form","step_id":"configure","data_schema":[
+              {"name":"host","required":true,"type":"string"},
+              {"name":"port","required":true,"type":"integer"},
+              {"name":"username","optional":true,"type":"string"},
+              {"name":"password","optional":true,"type":"string"}
+            ]}
+            """.trimIndent()
+        )
+        assertEquals(
+            mapOf("host" to "192.168.1.170", "port" to 5000, "username" to "admin", "password" to "secret"),
+            HomeAssistantProtocol.onvifConfigurePayload(ha2026Form, "Porch", "192.168.1.170", 5000, "admin", "secret")
+        )
+
+        val legacyForm = JSON.parseObject(
+            """
+            {"type":"form","step_id":"configure","data_schema":[
+              {"name":"name","required":true,"type":"string"},
+              {"name":"host","required":true,"type":"string"},
+              {"name":"port","required":true,"type":"integer"}
+            ]}
+            """.trimIndent()
+        )
+        assertEquals(
+            mapOf("name" to "Porch", "host" to "192.168.1.170", "port" to 5000, "username" to "admin", "password" to "secret"),
+            HomeAssistantProtocol.onvifConfigurePayload(legacyForm, "Porch", "192.168.1.170", 5000, "admin", "secret")
+        )
+    }
 }
