@@ -322,11 +322,13 @@ class SecureSettingsStore(context: Context) {
             fun JSONObject.optText(key: String): String? = if (isNull(key)) null else getString(key)
             // 2.0.0 also stored detected-but-unaddable options as REMOVED; those are no longer tracked.
             return (0 until array.length()).map(array::getJSONObject).filter { it.getString("status") != "REMOVED" }.map { item ->
+                // ADDING is transient in-memory work; if an earlier run died mid-add, recover to AVAILABLE on load.
+                val rawStatus = IntegrationStatus.valueOf(item.getString("status"))
                 HaIntegrationOption(
                     key = item.getString("key"),
                     label = item.getString("label"),
                     handler = item.optText("handler"),
-                    status = IntegrationStatus.valueOf(item.getString("status")),
+                    status = if (rawStatus == IntegrationStatus.ADDING) IntegrationStatus.AVAILABLE else rawStatus,
                     entryId = item.optText("entryId"),
                     deviceRegistryId = item.optText("deviceRegistryId"),
                     openUrl = item.optText("openUrl"),

@@ -1620,7 +1620,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         val adding = option.copy(status = IntegrationStatus.ADDING, error = null, updatedAt = System.currentTimeMillis())
         updateIntegration(key) { adding }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, adding) }
             val progress = { text: String ->
                 viewModelScope.launch {
                     update { if (activatedDevice?.deviceId == device.deviceId) copy(integrationProgress = integrationProgress + (key to text)) else this }

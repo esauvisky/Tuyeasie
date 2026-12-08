@@ -193,7 +193,11 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                         CardAction("Open", { viewModel.openIntegration(option.key, uriHandler::openUri) })
                     }
                     IntegrationStatus.ADDING -> Unit
-                    IntegrationStatus.AVAILABLE, IntegrationStatus.FAILED -> CardAction("Add", { viewModel.addIntegration(option.key) })
+                    IntegrationStatus.AVAILABLE, IntegrationStatus.FAILED -> CardAction(
+                        "Add",
+                        { viewModel.addIntegration(option.key) },
+                        enabled = canAddIntegration(option.key, state.networkReport)
+                    )
                 }
             }
         }
@@ -301,6 +305,18 @@ fun InstallIntegrationsDialog(state: OnboardingUiState, viewModel: OnboardingVie
         },
         dismissButton = { TextButton(onClick = viewModel::dismissInstallOffer, enabled = !installing) { Text("Not now") } }
     )
+}
+
+private fun canAddIntegration(key: String, report: com.emi.tuyeasie.data.NetworkReport?): Boolean {
+    if (report == null) return false
+    val streams = report.onvif?.streams.orEmpty().ifEmpty { report.portScanStreams }
+    return when {
+        key == IntegrationKeys.TUYA_LOCAL || key == IntegrationKeys.LOCAL_TUYA -> report.ip != null
+        key == IntegrationKeys.ONVIF -> report.onvif != null
+        key == IntegrationKeys.GENERIC -> streams.isNotEmpty()
+        key.startsWith("${IntegrationKeys.GENERIC}:") -> key.substringAfter(':').toIntOrNull()?.let { it in streams.indices } == true
+        else -> false
+    }
 }
 
 private const val HACS_SETUP_URL = "https://hacs.xyz/docs/use/"
