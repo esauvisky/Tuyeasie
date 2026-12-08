@@ -50,6 +50,7 @@ import com.emi.tuyeasie.data.TuyaActivationRepository
 import com.emi.tuyeasie.data.TuyaBleDevice
 import com.emi.tuyeasie.data.TuyaHotspot
 import com.emi.tuyeasie.data.TuyaLanScanner
+import com.emi.tuyeasie.data.TuyaLocalProfileOption
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.deviceCapabilities
 import com.emi.tuyeasie.data.lastSignedInTuyaUid
@@ -199,6 +200,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private val accountRepository by lazy { TuyaAccountRepository(application, store) }
     private val addressResolver = DeviceAddressResolver(application)
     private val sdkLock = tuyaSdkLock
+    // Prevents scan-time probeTuyaLocal and user-initiated addTuyaLocal from opening two HA flows for the same device.
+    private val tuyaLocalFlowLock = kotlinx.coroutines.sync.Mutex()
     private var prepareJob: Job? = null
     private var pairingAccount: TuyaAccount? = null
     // Pairing re-prepares with the generated account as soon as a device is imported, while that device stays open.
@@ -1031,7 +1034,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             if (option.status != IntegrationStatus.ADDED) return@map option
             val association = live[option.entryId]
                 ?: return@map option.copy(status = IntegrationStatus.AVAILABLE, entryId = null, deviceRegistryId = null, openUrl = null,
-                    updatedAt = System.currentTimeMillis())
+                    profile = null, updatedAt = System.currentTimeMillis())
             option.copy(deviceRegistryId = association.deviceRegistryId, openUrl = association.openUrl)
         }
         if (synced == saved) return
@@ -1308,9 +1311,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             if (scanGeneration.get() != generation) return@launch
             updateIfCurrent { copy(scanProgress = "Checking services on ${address.ip}…") }
             val preferred = withContext(Dispatchers.IO) { preferredCredentials(deviceId) }
-            val (report, matchedCredentials) = withContext(Dispatchers.IO) { probeServices(address, ports, preferred, discovery.await()) }
+            val (rawReport, matchedCredentials) = withContext(Dispatchers.IO) { probeServices(address, ports, preferred, discovery.await()) }
             if (scanGeneration.get() != generation) return@launch
-            withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, report) }
+            val report = withContext(Dispatchers.IO) {
+                val previousProfiles = store.loadNetworkReport(deviceId)?.tuyaLocalProfiles.orEmpty()
+                rawReport.copy(tuyaLocalProfiles = previousProfiles).also { store.saveNetworkReport(deviceId, it) }
+            }
             // Without Home Assistant the flow handlers are unknown, so the saved catalog stays as it was.
             val handlers = if (!current.settings.homeAssistantConfigured) null else try {
                 withContext(Dispatchers.IO) { homeAssistantClient.availableFlowHandlers() }.also { syncIntegrations(deviceId) }
@@ -1331,30 +1337,34 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             var protocolVersion = report.protocolVersion
             var productKey = report.productKey
             var uuid = report.uuid
+            var tuyaLocalProfiles = report.tuyaLocalProfiles
             val probe = if (!canProbe) null else try {
                 val device = checkNotNull(current.activatedDevice) { "Scan finished without an open device" }
                 val progress = { text: String -> viewModelScope.launch { updateIfCurrent { copy(scanProgress = text) } }; Unit }
-                if (protocolVersion == null) {
-                    discoverLanInfo(deviceId, progress)?.let { found ->
-                        protocolVersion = found.protocolVersion
-                        productKey = found.productKey ?: productKey
-                        uuid = found.uuid ?: uuid
+                tuyaLocalFlowLock.withLock {
+                    if (protocolVersion == null) {
+                        discoverLanInfo(deviceId, progress)?.let { found ->
+                            protocolVersion = found.protocolVersion
+                            productKey = found.productKey ?: productKey
+                            uuid = found.uuid ?: uuid
+                        }
                     }
+                    updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
+                    val announced = protocolVersion
+                    val result = withContext(Dispatchers.IO) {
+                        homeAssistantClient.probeTuyaLocal(device, checkNotNull(report.ip), announced, progress)
+                    }
+                    // For a device that announced nothing, the version Tuya Local connected with is the one to keep.
+                    if (announced == null) protocolVersion = result.protocolVersion
+                    if (result.profiles.isNotEmpty()) tuyaLocalProfiles = result.profiles
+                    result.probe
                 }
-                updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
-                val announced = protocolVersion
-                val result = withContext(Dispatchers.IO) {
-                    homeAssistantClient.probeTuyaLocal(device, checkNotNull(report.ip), announced, progress)
-                }
-                // For a device that announced nothing, the version Tuya Local connected with is the one to keep.
-                if (announced == null) protocolVersion = result.protocolVersion
-                result.probe
             } catch (e: HomeAssistantException) {
                 updateIfCurrent { copy(scanError = "Could not ask Tuya Local about a profile: ${homeAssistantMessage(e, settings)}") }
                 null
             }
             if (scanGeneration.get() != generation) return@launch
-            val versioned = report.copy(protocolVersion = protocolVersion, productKey = productKey, uuid = uuid)
+            val versioned = report.copy(protocolVersion = protocolVersion, productKey = productKey, uuid = uuid, tuyaLocalProfiles = tuyaLocalProfiles)
             if (versioned != report) withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, versioned) }
             val recommendation = if (handlers == null) null else recommendTuyaIntegration(capabilities, probe)
             val adopted = if (current.onvifRecord == null && matchedCredentials != null) {
@@ -1629,13 +1639,28 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 } else report
                 update { copy(integrationProgress = integrationProgress - key) }
-                val record = current.onvifRecord
-                val association = withContext(Dispatchers.IO) {
-                    val credentials = record?.let { Credentials(it.username, it.password) }
-                        ?: preferredCredentials(device.deviceId) ?: Credentials.DEFAULT
-                    homeAssistantClient.addIntegration(option, device, versioned, credentials, capabilities.dataPoints, progress)
+                if (key == IntegrationKeys.TUYA_LOCAL) {
+                    val result = tuyaLocalFlowLock.withLock {
+                        withContext(Dispatchers.IO) {
+                            homeAssistantClient.addTuyaLocal(
+                                device,
+                                checkNotNull(versioned.ip) { "Tuya Local needs a LAN address" },
+                                versioned.protocolVersion,
+                                onProgress = progress
+                            )
+                        }
+                    }
+                    if (result.profiles.isNotEmpty()) saveTuyaLocalProfiles(device.deviceId, result.profiles)
+                    persistIntegrationSuccess(key, result.association, result.profile)
+                } else {
+                    val record = current.onvifRecord
+                    val association = withContext(Dispatchers.IO) {
+                        val credentials = record?.let { Credentials(it.username, it.password) }
+                            ?: preferredCredentials(device.deviceId) ?: Credentials.DEFAULT
+                        homeAssistantClient.addIntegration(option, device, versioned, credentials, capabilities.dataPoints)
+                    }
+                    persistIntegrationSuccess(key, association)
                 }
-                persistIntegrationSuccess(key, association)
             } catch (e: HomeAssistantException) {
                 if (key == IntegrationKeys.TUYA_LOCAL && e.error == HomeAssistantError.UNSUPPORTED_PROFILE) {
                     failIntegration(key, "Tuya Local has no profile for product ${device.productId}. Add Local Tuya instead.")
@@ -1645,6 +1670,103 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 update { copy(integrationProgress = integrationProgress - key) }
             }
         }
+    }
+
+    /** Replaces the existing Tuya Local entry in Home Assistant with one using the user's chosen profile. */
+    fun changeTuyaLocalProfile(profile: TuyaLocalProfileOption) {
+        val device = checkNotNull(current.activatedDevice) { "No device for profile change" }
+        val report = checkNotNull(current.networkReport) { "No completed device scan" }
+        val option = current.integrationOptions.single { it.key == IntegrationKeys.TUYA_LOCAL }
+        check(option.status == IntegrationStatus.ADDED) { "Tuya Local is not added" }
+        val entryId = checkNotNull(option.entryId) { "Added Tuya Local has no entry ID" }
+        val adding = option.copy(status = IntegrationStatus.ADDING, error = null, updatedAt = System.currentTimeMillis())
+        update {
+            copy(
+                integrationOptions = integrationOptions.map { if (it.key == IntegrationKeys.TUYA_LOCAL) adding else it },
+                integrationProgress = integrationProgress + (IntegrationKeys.TUYA_LOCAL to "Changing profile to ${profile.label}…")
+            )
+        }
+        viewModelScope.launch {
+            val progress = { text: String ->
+                viewModelScope.launch {
+                    update { if (activatedDevice?.deviceId == device.deviceId) copy(integrationProgress = integrationProgress + (IntegrationKeys.TUYA_LOCAL to text)) else this }
+                }
+                Unit
+            }
+            var removedOld = false
+            try {
+                val result = tuyaLocalFlowLock.withLock {
+                    withContext(Dispatchers.IO) { homeAssistantClient.removeIntegrationEntry(entryId) }
+                    removedOld = true
+                    withContext(Dispatchers.IO) {
+                        homeAssistantClient.addTuyaLocal(
+                            device,
+                            checkNotNull(report.ip) { "Tuya Local needs a LAN address" },
+                            report.protocolVersion,
+                            preferredType = profile.value,
+                            onProgress = progress
+                        )
+                    }
+                }
+                if (result.profiles.isNotEmpty()) saveTuyaLocalProfiles(device.deviceId, result.profiles)
+                persistIntegrationSuccess(IntegrationKeys.TUYA_LOCAL, result.association, result.profile)
+            } catch (e: HomeAssistantException) {
+                if (removedOld) {
+                    val failed = option.copy(
+                        status = IntegrationStatus.FAILED,
+                        entryId = null,
+                        deviceRegistryId = null,
+                        openUrl = null,
+                        profile = null,
+                        error = e.publicMessage,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, failed) }
+                    updateIntegration(IntegrationKeys.TUYA_LOCAL) { failed }
+                } else {
+                    withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, option) }
+                    updateIntegration(IntegrationKeys.TUYA_LOCAL) { option }
+                    update { copy(notice = "Could not change Tuya Local profile: ${e.publicMessage}") }
+                }
+            } finally {
+                update { copy(integrationProgress = integrationProgress - IntegrationKeys.TUYA_LOCAL) }
+            }
+        }
+    }
+
+    /** Removes the Tuya Local entry in Home Assistant and adds the device through Local Tuya instead. */
+    fun switchTuyaLocalToLocalTuya() {
+        val device = checkNotNull(current.activatedDevice) { "No device for integration switch" }
+        val option = current.integrationOptions.single { it.key == IntegrationKeys.TUYA_LOCAL }
+        check(option.status == IntegrationStatus.ADDED) { "Tuya Local is not added" }
+        val entryId = checkNotNull(option.entryId) { "Added Tuya Local has no entry ID" }
+        update { copy(removingIntegrations = removingIntegrations + IntegrationKeys.TUYA_LOCAL) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { homeAssistantClient.removeIntegrationEntry(entryId) }
+            } catch (e: HomeAssistantException) {
+                update { copy(removingIntegrations = removingIntegrations - IntegrationKeys.TUYA_LOCAL, notice = "Not removed from Home Assistant: ${e.publicMessage}") }
+                return@launch
+            }
+            val removed = option.copy(status = IntegrationStatus.AVAILABLE, entryId = null, deviceRegistryId = null, openUrl = null,
+                profile = null, error = null, updatedAt = System.currentTimeMillis())
+            withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, removed) }
+            update {
+                if (activatedDevice?.deviceId != device.deviceId) this
+                else copy(removingIntegrations = removingIntegrations - IntegrationKeys.TUYA_LOCAL,
+                    integrationOptions = integrationOptions.map { if (it.key == IntegrationKeys.TUYA_LOCAL) removed else it })
+            }
+            addIntegration(IntegrationKeys.LOCAL_TUYA)
+        }
+    }
+
+    private suspend fun saveTuyaLocalProfiles(deviceId: String, profiles: List<TuyaLocalProfileOption>) {
+        val fallback = current.networkReport
+        withContext(Dispatchers.IO) {
+            val saved = store.loadNetworkReport(deviceId) ?: checkNotNull(fallback) { "No scan for $deviceId" }
+            store.saveNetworkReport(deviceId, saved.copy(tuyaLocalProfiles = profiles))
+        }
+        update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.copy(tuyaLocalProfiles = profiles)) else this }
     }
 
     // A scan saved before versions were recorded, or whose address came from ONVIF, has no Tuya LAN broadcast
@@ -1728,7 +1850,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
             val removed = option.copy(status = IntegrationStatus.AVAILABLE, entryId = null, deviceRegistryId = null, openUrl = null,
-                error = null, updatedAt = System.currentTimeMillis())
+                profile = null, error = null, updatedAt = System.currentTimeMillis())
             withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, removed) }
             update {
                 if (activatedDevice?.deviceId != device.deviceId) this
@@ -1743,7 +1865,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         return accountRepository.savedAccounts().single { it.account == account }
     }
 
-    private suspend fun persistIntegrationSuccess(key: String, association: HaEntryAssociation) {
+    private suspend fun persistIntegrationSuccess(key: String, association: HaEntryAssociation, profile: TuyaLocalProfileOption? = null) {
         val deviceId = checkNotNull(current.activatedDevice) { "No active device after integration add" }.deviceId
         val old = current.integrationOptions.single { it.key == key }
         val saved = old.copy(
@@ -1751,6 +1873,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             entryId = association.entryId,
             deviceRegistryId = association.deviceRegistryId,
             openUrl = association.openUrl,
+            profile = profile ?: old.profile,
             error = null,
             updatedAt = System.currentTimeMillis()
         )

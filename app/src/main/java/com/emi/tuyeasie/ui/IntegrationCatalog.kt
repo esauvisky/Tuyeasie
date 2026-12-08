@@ -36,7 +36,7 @@ fun buildIntegrationCatalog(capabilities: DeviceCapabilities, report: NetworkRep
             else -> IntegrationStatus.AVAILABLE
         }
         HaIntegrationOption(key, label, handler, status, old?.entryId, old?.deviceRegistryId, old?.openUrl, old?.error,
-            old?.updatedAt ?: System.currentTimeMillis())
+            old?.updatedAt ?: System.currentTimeMillis(), old?.profile)
     }
 }
 

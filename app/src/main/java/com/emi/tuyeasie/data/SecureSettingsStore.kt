@@ -331,7 +331,8 @@ class SecureSettingsStore(context: Context) {
                     deviceRegistryId = item.optText("deviceRegistryId"),
                     openUrl = item.optText("openUrl"),
                     error = item.optText("error"),
-                    updatedAt = item.getLong("updatedAt")
+                    updatedAt = item.getLong("updatedAt"),
+                    profile = item.optJSONObject("profile")?.let(::readProfileOption)
                 )
             }
         }
@@ -381,6 +382,18 @@ class SecureSettingsStore(context: Context) {
         .put("openUrl", option.openUrl ?: JSONObject.NULL)
         .put("error", option.error ?: JSONObject.NULL)
         .put("updatedAt", option.updatedAt)
+        .put("profile", option.profile?.let(::writeProfileOption) ?: JSONObject.NULL)
+
+    private fun writeProfileOption(profile: TuyaLocalProfileOption) = JSONObject()
+        .put("value", profile.value)
+        .put("configType", profile.configType)
+        .put("label", profile.label)
+
+    private fun readProfileOption(json: JSONObject) = TuyaLocalProfileOption(
+        value = json.getString("value"),
+        configType = json.getString("configType"),
+        label = json.getString("label")
+    )
 
     private fun writeDataPointSchemas(points: List<TuyaDataPointSchema>) = JSONArray(points.map {
         JSONObject()
@@ -454,7 +467,10 @@ class SecureSettingsStore(context: Context) {
                 )
             },
             onvifError = json.optText("onvifError"),
-            portScanStreams = streams(json.getJSONArray("portScanStreams"))
+            portScanStreams = streams(json.getJSONArray("portScanStreams")),
+            tuyaLocalProfiles = json.optJSONArray("tuyaLocalProfiles")?.let { array ->
+                (0 until array.length()).map { readProfileOption(array.getJSONObject(it)) }
+            } ?: emptyList()
         )
     }
 
@@ -494,6 +510,7 @@ class SecureSettingsStore(context: Context) {
             }.orNull())
             .put("onvifError", report.onvifError.orNull())
             .put("portScanStreams", streams(report.portScanStreams))
+            .put("tuyaLocalProfiles", JSONArray(report.tuyaLocalProfiles.map(::writeProfileOption)))
         val committed = preferences.edit().putString(KEY_NETWORK_PREFIX + deviceId, json.toString()).commit()
         check(committed) { "Unable to persist network report" }
     }

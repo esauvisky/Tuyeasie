@@ -12,6 +12,7 @@ import com.emi.tuyeasie.data.IntegrationKeys
 import com.emi.tuyeasie.data.NetworkReport
 import com.emi.tuyeasie.data.SecureSettingsStore
 import com.emi.tuyeasie.data.TuyaDataPointSchema
+import com.emi.tuyeasie.data.TuyaLocalProfileOption
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -41,8 +42,19 @@ enum class HomeAssistantError {
 /** Tuya Local's answer for one device: a profile matched, none did, or Home Assistant could not reach the device. */
 enum class TuyaLocalProbe { MATCH, NO_MATCH, UNREACHABLE }
 
-/** A probe's answer and, when Tuya Local connected to the device during it, the protocol version that worked. */
-class TuyaLocalProbeResult(val probe: TuyaLocalProbe, val protocolVersion: String?)
+/** A probe's answer, the protocol version that worked, and the matching profiles Tuya Local offered. */
+class TuyaLocalProbeResult(
+    val probe: TuyaLocalProbe,
+    val protocolVersion: String?,
+    val profiles: List<TuyaLocalProfileOption> = emptyList()
+)
+
+/** Result of adding or updating a Tuya Local entry, including the chosen profile and full list when select_type ran. */
+class TuyaLocalAddResult(
+    val association: HaEntryAssociation,
+    val profile: TuyaLocalProfileOption?,
+    val profiles: List<TuyaLocalProfileOption>
+)
 
 /** Store Home Assistant uses to install custom integrations: the built-in Marketplace (HA 2026.11+) or legacy HACS. */
 enum class IntegrationStore(val label: String) {
@@ -132,11 +144,9 @@ class HomeAssistantClient(
         device: ActivatedDevice,
         report: NetworkReport,
         credentials: Credentials?,
-        dataPoints: List<TuyaDataPointSchema>,
-        onProgress: (String) -> Unit
+        dataPoints: List<TuyaDataPointSchema>
     ): HaEntryAssociation {
         val entryId = when (option.key) {
-            IntegrationKeys.TUYA_LOCAL -> addTuyaLocal(device, checkNotNull(report.ip) { "Tuya Local needs a LAN address" }, report.protocolVersion, onProgress)
             IntegrationKeys.LOCAL_TUYA -> addLocalTuya(device, checkNotNull(report.ip) { "Local Tuya needs a LAN address" }, report.protocolVersion, dataPoints)
             "onvif" -> {
                 val service = checkNotNull(report.onvif) { "No ONVIF service probe result is available" }
@@ -213,7 +223,8 @@ class HomeAssistantClient(
             if (tuyaLocalConnectionFailed(step)) return@withVerifiedSession TuyaLocalProbeResult(TuyaLocalProbe.UNREACHABLE, null)
             val stepId = step.getString("step_id")
             if (stepId != "select_type" && stepId != "select_type_auto_detected") throw flowFailure(step)
-            TuyaLocalProbeResult(if (extractDefaultType(step) == null) TuyaLocalProbe.NO_MATCH else TuyaLocalProbe.MATCH, protocolVersion)
+            val profiles = HomeAssistantProtocol.tuyaLocalProfileOptions(step)
+            TuyaLocalProbeResult(if (profiles.isEmpty()) TuyaLocalProbe.NO_MATCH else TuyaLocalProbe.MATCH, protocolVersion, profiles)
         } finally {
             if (step.getString("type") == "form") httpRequest("DELETE", flowPath, null)
         }
@@ -312,74 +323,96 @@ class HomeAssistantClient(
         )
     }
 
-    private fun addTuyaLocal(
+    /**
+     * Adds or updates the device in Home Assistant's Tuya Local integration. Picks Tuya Local's top-ranked profile by
+     * default, or `preferredType` when the user chose a specific profile.
+     */
+    fun addTuyaLocal(
         device: ActivatedDevice,
         host: String,
         lanProtocolVersion: String?,
+        preferredType: String? = null,
         onProgress: (String) -> Unit
-    ): String = withVerifiedSession { session ->
+    ): TuyaLocalAddResult = withVerifiedSession { session ->
         validateDevice(device)
         val existingId = findTuyaLocalEntryId(session, device.deviceId)
-        if (existingId != null) {
+        if (existingId != null && preferredType == null) {
             updateTuyaLocalOptions(existingId, host, device.localKey, lanProtocolVersion, onProgress)
             session.callCommand("config_entries/update", mapOf("entry_id" to existingId, "title" to device.name))
-            return@withVerifiedSession awaitLoadedEntry(session, device)
+            val entryId = awaitLoadedEntry(session, device)
+            return@withVerifiedSession TuyaLocalAddResult(
+                entryAssociation(device.deviceId, entryId, IntegrationKeys.TUYA_LOCAL),
+                profile = null,
+                profiles = emptyList()
+            )
         }
         dropTuyaLocalDiscoveries(session, device.deviceId, host)
         var step = postFlow("/api/config/config_entries/flow", mapOf("handler" to "tuya_local"))
         val flowId = step.getString("flow_id")
             ?: throw invalidResponse("Home Assistant returned no Tuya Local flow ID.")
         val flowPath = "/api/config/config_entries/flow/$flowId"
-        if (step.getString("type") == "form" && step.getString("step_id") == "user") {
-            step = postFlow(flowPath, mapOf("setup_mode" to "manual"))
-        }
-        requireFlowStep(step, "local")
-        step = connectTuyaLocal(
-            flowPath,
-            mapOf("device_id" to device.deviceId, "host" to host, "local_key" to device.localKey, "poll_only" to false),
-            lanProtocolVersion,
-            HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE,
-            onProgress
-        ).first
-        if (tuyaLocalConnectionFailed(step)) throw tuyaLocalUnreachable(host, lanProtocolVersion)
-        if (step.getString("type") == "abort") {
-            if (step.getString("reason") == "not_supported") {
+        try {
+            if (step.getString("type") == "form" && step.getString("step_id") == "user") {
+                step = postFlow(flowPath, mapOf("setup_mode" to "manual"))
+            }
+            requireFlowStep(step, "local")
+            step = connectTuyaLocal(
+                flowPath,
+                mapOf("device_id" to device.deviceId, "host" to host, "local_key" to device.localKey, "poll_only" to false),
+                lanProtocolVersion,
+                HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE,
+                onProgress
+            ).first
+            if (tuyaLocalConnectionFailed(step)) throw tuyaLocalUnreachable(host, lanProtocolVersion)
+            if (step.getString("type") == "abort") {
+                if (step.getString("reason") == "not_supported") {
+                    throw HomeAssistantException(
+                        HomeAssistantError.UNSUPPORTED_PROFILE,
+                        "The device profile is not supported by Tuya Local."
+                    )
+                }
+                throw flowFailure(step)
+            }
+            val stepId = step.getString("step_id")
+            if (step.getString("type") != "form" ||
+                (stepId != "select_type" && stepId != "select_type_auto_detected")
+            ) {
+                throw flowFailure(step)
+            }
+            val options = HomeAssistantProtocol.tuyaLocalProfileOptions(step)
+            val chosen = if (preferredType == null) options.firstOrNull() else {
+                val targetConfig = preferredType.substringBefore("||")
+                options.firstOrNull { it.value == preferredType || it.configType == targetConfig }
+            }
+            if (chosen == null) {
                 throw HomeAssistantException(
                     HomeAssistantError.UNSUPPORTED_PROFILE,
-                    "The device profile is not supported by Tuya Local."
+                    if (preferredType == null) "Tuya Local offered no matching device profile."
+                    else "Tuya Local no longer offers profile ${preferredType.substringBefore("||")} for this device."
                 )
             }
-            throw flowFailure(step)
-        }
-        val stepId = step.getString("step_id")
-        if (step.getString("type") != "form" ||
-            (stepId != "select_type" && stepId != "select_type_auto_detected")
-        ) {
-            throw flowFailure(step)
-        }
-        val selectedType = extractDefaultType(step)
-            ?: throw HomeAssistantException(
-                HomeAssistantError.UNSUPPORTED_PROFILE,
-                "Tuya Local offered no matching device profile."
-            )
-        step = postFlow(flowPath, mapOf("type" to selectedType))
-        requireFlowStep(step, "choose_entities")
-        val choosePayload = linkedMapOf<String, Any?>("name" to device.name)
-        val schema = step.getJSONArray("data_schema")
-        if (schema != null) {
-            for (index in 0 until schema.size) {
-                val field = schema.getJSONObject(index) ?: continue
-                val fieldName = field.getString("name") ?: continue
-                if (fieldName != "name" && field.containsKey("default")) {
-                    choosePayload[fieldName] = field.get("default")
+            step = postFlow(flowPath, mapOf("type" to chosen.value))
+            requireFlowStep(step, "choose_entities")
+            val choosePayload = linkedMapOf<String, Any?>("name" to device.name)
+            val schema = step.getJSONArray("data_schema")
+            if (schema != null) {
+                for (index in 0 until schema.size) {
+                    val field = schema.getJSONObject(index) ?: continue
+                    val fieldName = field.getString("name") ?: continue
+                    if (fieldName != "name" && field.containsKey("default")) {
+                        choosePayload[fieldName] = field.get("default")
+                    }
                 }
             }
+            step = postFlow(flowPath, choosePayload)
+            if (step.getString("type") != "create_entry") {
+                throw flowFailure(step)
+            }
+            val entryId = awaitLoadedEntry(session, device)
+            TuyaLocalAddResult(entryAssociation(device.deviceId, entryId, IntegrationKeys.TUYA_LOCAL), chosen, options)
+        } finally {
+            if (step.getString("type") == "form") httpRequest("DELETE", flowPath, null)
         }
-        val created = postFlow(flowPath, choosePayload)
-        if (created.getString("type") != "create_entry") {
-            throw flowFailure(created)
-        }
-        awaitLoadedEntry(session, device)
     }
 
     /**
@@ -592,28 +625,6 @@ class HomeAssistantClient(
             HomeAssistantError.SERVER_ERROR,
             "Tuya Local could not connect to the device at $host with protocol ${tried.joinToString(", ")}. Check that Home Assistant can reach the device."
         )
-    }
-
-    private fun extractDefaultType(step: JSONObject): String? {
-        val schema = step.getJSONArray("data_schema") ?: return null
-        for (index in 0 until schema.size) {
-            val field = schema.getJSONObject(index) ?: continue
-            if (field.getString("name") != "type") continue
-            field.getString("default")?.takeIf { it.isNotBlank() }?.let { return it }
-            val options = field.getJSONObject("selector")
-                ?.getJSONObject("select")
-                ?.getJSONArray("options")
-            if (options != null && options.isNotEmpty()) {
-                val first = options.get(0)
-                if (first is JSONObject) {
-                    return first.getString("value")
-                }
-                if (first is String) {
-                    return first
-                }
-            }
-        }
-        return null
     }
 
     /** Removes every tracked integration entry, entries linked in HA's device registry, and legacy titled entries. */
@@ -1356,6 +1367,47 @@ internal object HomeAssistantProtocol {
     /** The versions to send to Tuya Local, in order: a known version and its device22 variant, or `whenUnknown`. */
     fun tuyaLocalVersions(lanProtocolVersion: String?, whenUnknown: List<String>): List<String> =
         if (lanProtocolVersion == null) whenUnknown else listOfNotNull(lanProtocolVersion, TUYA_LOCAL_DEVICE22_VARIANT[lanProtocolVersion])
+
+    /**
+     * Reads Tuya Local's `select_type` options, deduplicated to one entry per `config_type` (multiple brand/model
+     * variants of the same YAML config produce identical entities) with the default pick first.
+     */
+    fun tuyaLocalProfileOptions(step: JSONObject): List<TuyaLocalProfileOption> {
+        val schema = step.getJSONArray("data_schema") ?: return emptyList()
+        val field = (0 until schema.size).mapNotNull { schema.getJSONObject(it) }
+            .firstOrNull { it.getString("name") == "type" } ?: return emptyList()
+        val defaultValue = field.getString("default")?.takeIf { it.isNotBlank() }
+        val rawOptions = field.getJSONObject("selector")?.getJSONObject("select")?.getJSONArray("options")
+            ?: field.getJSONArray("options")
+        val parsed = buildList {
+            if (rawOptions != null) {
+                for (index in 0 until rawOptions.size) {
+                    val item = rawOptions.get(index)
+                    val (value, label) = when (item) {
+                        is JSONObject -> {
+                            val v = item.getString("value")?.takeIf { it.isNotBlank() } ?: continue
+                            val l = item.getString("label")?.takeIf { it.isNotBlank() } ?: v.substringBefore("||")
+                            v to l
+                        }
+                        is String -> item.takeIf { it.isNotBlank() }?.let { it to it.substringBefore("||") } ?: continue
+                        else -> continue
+                    }
+                    add(TuyaLocalProfileOption(value, value.substringBefore("||"), label))
+                }
+            }
+        }
+        if (parsed.isEmpty()) {
+            return defaultValue?.let { listOf(TuyaLocalProfileOption(it, it.substringBefore("||"), it.substringBefore("||"))) }
+                ?: emptyList()
+        }
+        // Put the default first so it wins deduplication for its config_type and is preselected in the UI.
+        val ordered = if (defaultValue == null) parsed else {
+            val defaultOption = parsed.firstOrNull { it.value == defaultValue }
+                ?: TuyaLocalProfileOption(defaultValue, defaultValue.substringBefore("||"), defaultValue.substringBefore("||"))
+            listOf(defaultOption) + parsed.filterNot { it.value == defaultValue }
+        }
+        return ordered.distinctBy { it.configType }
+    }
 
     // Local Tuya tries each version in turn for "auto", and gives up on the first one that errors.
     private val LOCAL_TUYA_PROTOCOLS = setOf("3.1", "3.2", "3.3", "3.4", "3.5")

@@ -62,6 +62,13 @@ object IntegrationKeys {
     const val GENERIC = "generic"
 }
 
+/** One distinct device profile offered by Tuya Local's select_type step. */
+data class TuyaLocalProfileOption(
+    val value: String,
+    val configType: String,
+    val label: String
+)
+
 data class HaIntegrationOption(
     val key: String,
     val label: String,
@@ -71,7 +78,8 @@ data class HaIntegrationOption(
     val deviceRegistryId: String?,
     val openUrl: String?,
     val error: String?,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val profile: TuyaLocalProfileOption? = null
 )
 
 data class HaEntryAssociation(
@@ -149,5 +157,6 @@ data class NetworkReport(
     val openPorts: List<OpenPort>,
     val onvif: OnvifInfo?,
     val onvifError: String?,
-    val portScanStreams: List<DetectedStream>
+    val portScanStreams: List<DetectedStream>,
+    val tuyaLocalProfiles: List<TuyaLocalProfileOption> = emptyList()
 )

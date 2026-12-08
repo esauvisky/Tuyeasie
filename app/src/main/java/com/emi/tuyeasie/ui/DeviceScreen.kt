@@ -4,13 +4,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,14 +47,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.emi.tuyeasie.data.CameraOnvifRepository
+import com.emi.tuyeasie.data.IntegrationKeys
 import com.emi.tuyeasie.data.IntegrationStatus
+import com.emi.tuyeasie.data.TuyaLocalProfileOption
 import com.emi.tuyeasie.hass.IntegrationStore
 import com.emi.tuyeasie.ui.theme.LocalHaBar
 
@@ -134,6 +144,8 @@ private fun RenameDialog(current: String, inHomeAssistant: Boolean, onRename: (S
 private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpenSettings: () -> Unit) {
     val uriHandler = LocalUriHandler.current
     var removing by remember { mutableStateOf<String?>(null) }
+    var pickingProfile by remember { mutableStateOf(false) }
+    val tuyaLocalProfiles = state.networkReport?.tuyaLocalProfiles.orEmpty()
     HaCard(title = "Home Assistant") {
         if (!state.settings.homeAssistantConfigured) {
             EntityRow(icon = { EntityIcon(Icons.Outlined.Home, RowTone.NEUTRAL) }, title = "Not set up", state = "Add a URL and token to add this device") {
@@ -165,7 +177,7 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                     beingRemoved -> "Removing…"
                     // Only the Tuya protocol steps report progress; every other add is a single request.
                     option.status == IntegrationStatus.ADDING -> state.integrationProgress[option.key] ?: "Adding…"
-                    option.status == IntegrationStatus.ADDED -> "Added to Home Assistant"
+                    option.status == IntegrationStatus.ADDED -> option.profile?.let { "Added · ${it.label}" } ?: "Added to Home Assistant"
                     option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
                     option.key == state.tuyaRecommendation?.key -> "Recommended. ${checkNotNull(state.tuyaRecommendation).reason}"
                     else -> "Not added"
@@ -174,16 +186,49 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 onLongClick = if (option.status == IntegrationStatus.ADDED && !beingRemoved) { { removing = option.key } } else null
             ) {
                 if (!beingRemoved) when (option.status) {
-                    IntegrationStatus.ADDED -> CardAction("Open", { viewModel.openIntegration(option.key, uriHandler::openUri) })
+                    IntegrationStatus.ADDED -> {
+                        if (option.key == IntegrationKeys.TUYA_LOCAL && tuyaLocalProfiles.size > 1) {
+                            CardAction("Profile", { pickingProfile = true })
+                        }
+                        CardAction("Open", { viewModel.openIntegration(option.key, uriHandler::openUri) })
+                    }
                     IntegrationStatus.ADDING -> Unit
                     IntegrationStatus.AVAILABLE, IntegrationStatus.FAILED -> CardAction("Add", { viewModel.addIntegration(option.key) })
                 }
             }
         }
         MissingRecommendationRow(state, viewModel)
+        if (state.integrationOptions.any { it.status == IntegrationStatus.ADDED }) {
+            Text(
+                "Hold an added integration to remove it from Home Assistant.",
+                style = MaterialTheme.typography.bodySmall,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        }
         state.scanError?.let { InlineError(it) }
     }
     if (state.integrationChooserVisible) IntegrationChooserDialog(state, viewModel)
+    if (pickingProfile) {
+        val tuyaLocal = state.integrationOptions.firstOrNull { it.key == IntegrationKeys.TUYA_LOCAL && it.status == IntegrationStatus.ADDED }
+        if (tuyaLocal != null && tuyaLocalProfiles.size > 1) {
+            val canSwitchToLocalTuya = state.integrationOptions.any {
+                it.key == IntegrationKeys.LOCAL_TUYA && it.status == IntegrationStatus.AVAILABLE
+            }
+            TuyaLocalProfileDialog(
+                profiles = tuyaLocalProfiles,
+                currentProfile = tuyaLocal.profile,
+                deviceName = state.activatedDevice?.name,
+                canSwitchToLocalTuya = canSwitchToLocalTuya,
+                onConfirm = { pickingProfile = false; viewModel.changeTuyaLocalProfile(it) },
+                onSwitchToLocalTuya = { pickingProfile = false; viewModel.switchTuyaLocalToLocalTuya() },
+                onDismiss = { pickingProfile = false }
+            )
+        } else {
+            pickingProfile = false
+        }
+    }
     removing?.let { key ->
         AlertDialog(
             onDismissRequest = { removing = null },
@@ -280,6 +325,81 @@ private fun IntegrationChooserDialog(state: OnboardingUiState, viewModel: Onboar
             }
         },
         dismissButton = { TextButton(onClick = viewModel::dismissIntegrationChooser) { Text("Skip") } }
+    )
+}
+
+@Composable
+private fun TuyaLocalProfileDialog(
+    profiles: List<TuyaLocalProfileOption>,
+    currentProfile: TuyaLocalProfileOption?,
+    deviceName: String?,
+    canSwitchToLocalTuya: Boolean,
+    onConfirm: (TuyaLocalProfileOption) -> Unit,
+    onSwitchToLocalTuya: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedValue by remember(profiles, currentProfile) {
+        mutableStateOf(currentProfile?.value ?: profiles.first().value)
+    }
+    var query by remember(profiles) { mutableStateOf("") }
+    val filtered = remember(profiles, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) profiles
+        else profiles.filter { it.label.lowercase().contains(q) || it.configType.lowercase().contains(q) }
+    }
+    val selectedOption = filtered.firstOrNull { it.value == selectedValue }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Change Tuya Local profile") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Tuya Local found ${profiles.size} matching profiles${deviceName?.let { " for $it" } ?: ""}. Changing it recreates the Tuya Local entry in Home Assistant.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (profiles.size > 8) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("Filter profiles") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (filtered.isEmpty()) {
+                    Text("No profiles match \"$query\".", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(filtered, key = { it.value }) { option ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.RadioButton) { selectedValue = option.value }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                RadioButton(selected = selectedValue == option.value, onClick = null)
+                                Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
+                if (canSwitchToLocalTuya) {
+                    TextButton(
+                        onClick = onSwitchToLocalTuya,
+                        modifier = Modifier.align(Alignment.End)
+                    ) { Text("None of these, use Local Tuya") }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(checkNotNull(selectedOption)) },
+                enabled = selectedOption != null && selectedOption.value != currentProfile?.value
+            ) { Text("Change") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }
 

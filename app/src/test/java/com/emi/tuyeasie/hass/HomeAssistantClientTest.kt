@@ -3,6 +3,7 @@ package com.emi.tuyeasie.hass
 import com.alibaba.fastjson.JSON
 import com.emi.tuyeasie.data.ActivatedDevice
 import com.emi.tuyeasie.data.TuyaDataPointSchema
+import com.emi.tuyeasie.data.TuyaLocalProfileOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -173,6 +174,40 @@ class HomeAssistantClientTest {
         assertEquals(listOf("3.5", "3.52"), HomeAssistantProtocol.tuyaLocalVersions("3.5", cycle))
         assertEquals(listOf("3.1"), HomeAssistantProtocol.tuyaLocalVersions("3.1", cycle))
     }
+
+    @Test
+    fun parsesAndDeduplicatesTuyaLocalProfileOptions() {
+        val step = JSON.parseObject(
+            """
+            {"type":"form","step_id":"select_type","data_schema":[
+              {"name":"type","default":"smartplugv2||Brand B||Model 2","selector":{"select":{"options":[
+                {"value":"smartplugv2||Brand A||Model 1","label":"Brand A Model 1 (smartplugv2)"},
+                {"value":"smartplugv2||Brand B||Model 2","label":"Brand B Model 2 (smartplugv2)"},
+                {"value":"simple_switch||Generic||Switch","label":"Generic Switch (simple_switch)"}
+              ]}}}
+            ]}
+            """.trimIndent()
+        )
+
+        val options = HomeAssistantProtocol.tuyaLocalProfileOptions(step)
+        assertEquals(
+            listOf(
+                TuyaLocalProfileOption("smartplugv2||Brand B||Model 2", "smartplugv2", "Brand B Model 2 (smartplugv2)"),
+                TuyaLocalProfileOption("simple_switch||Generic||Switch", "simple_switch", "Generic Switch (simple_switch)")
+            ),
+            options
+        )
+
+        val plainStep = JSON.parseObject(
+            """
+            {"type":"form","step_id":"select_type","data_schema":[
+              {"name":"type","selector":{"select":{"options":["smartplugv2","simple_switch"]}}}
+            ]}
+            """.trimIndent()
+        )
+        assertEquals(listOf("smartplugv2", "simple_switch"), HomeAssistantProtocol.tuyaLocalProfileOptions(plainStep).map { it.value })
+    }
+
     @Test
     fun omitsNameFromOnvifConfigurePayloadWhenSchemaDropsIt() {
         val ha2026Form = JSON.parseObject(
