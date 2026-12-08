@@ -205,7 +205,16 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
 
     private suspend fun loadDevices(saved: SavedTuyaAccount) {
         val result = try {
-            val devices = sdkLock.withLock { repository.listDevices(saved.account) }
+            val devices = sdkLock.withLock {
+                try {
+                    repository.listDevices(saved.account)
+                } catch (e: TuyaSdkException) {
+                    // 102 (network error) and 105 (USER_SESSION_INVALID) come from another account having just taken
+                    // over the SDK's single session; a fresh sign-in clears them.
+                    if (e.code != "102" && e.code != "105") throw e
+                    repository.listDevices(saved.account)
+                }
+            }
             withContext(Dispatchers.IO) { store.saveCachedDevices(saved.account.uid, devices) }
             Result.success(devices)
         } catch (e: TuyaSdkException) {
