@@ -400,7 +400,15 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             override fun onProductInfoFailed(uuid: String, code: String, message: String) {
                 if (pendingLookupUuid == uuid) {
                     pendingLookupUuid = null
-                    update { copy(hotspotStatus = HotspotStatus.ERROR, hotspotMessage = null) }
+                    update {
+                        copy(
+                            pairingKey = null,
+                            pairingName = null,
+                            pairingIconUrl = null,
+                            hotspotStatus = HotspotStatus.ERROR,
+                            hotspotMessage = null
+                        )
+                    }
                 }
                 update { copy(hotspotError = "Device lookup failed for $uuid ($code): $message") }
             }
@@ -641,6 +649,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             pendingLookupUuid = uuid
             update {
                 copy(
+                    pairingKey = uuid,
+                    pairingName = "Bluetooth device",
+                    pairingIconUrl = null,
+                    pairingBluetooth = true,
                     hotspotStatus = HotspotStatus.CONNECTING,
                     hotspotMessage = "Looking up device information…",
                     hotspotError = null
@@ -665,6 +677,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             }
             update {
                 copy(
+                    pairingKey = null,
+                    pairingName = null,
+                    pairingIconUrl = null,
                     hotspotStatus = HotspotStatus.READY,
                     cameraAccountDevice = device,
                     cameraEmail = "",
