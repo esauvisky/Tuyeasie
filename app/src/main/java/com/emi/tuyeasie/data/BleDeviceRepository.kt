@@ -14,14 +14,13 @@ data class TuyaBleDevice(
     val productId: String,
     val rssi: Int,
     val scan: ScanDeviceBean,
-    val productName: String? = null,
-    val iconUrl: String? = null
+    val productName: String? = null
 )
 
 class BleDeviceRepository {
     interface Listener {
         fun onDeviceFound(device: TuyaBleDevice)
-        fun onProductInfo(uuid: String, name: String, iconUrl: String)
+        fun onProductInfo(uuid: String, name: String)
         fun onProductInfoFailed(uuid: String, code: String, message: String)
         fun onScanFinished()
     }
@@ -73,7 +72,7 @@ class BleDeviceRepository {
                 override fun onSuccess(info: ConfigProductInfoBean) {
                     mainHandler.post {
                         if (!closed && scanGeneration == generation) {
-                            listener?.onProductInfo(bean.uuid, info.name, info.icon)
+                            listener?.onProductInfo(bean.uuid, info.name)
                         }
                     }
                 }

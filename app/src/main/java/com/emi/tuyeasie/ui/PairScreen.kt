@@ -267,7 +267,7 @@ private fun NearbyCard(state: OnboardingUiState, viewModel: OnboardingViewModel,
         }
         state.bleDevices.filter { it.uuid != state.pairingKey || !pairing }.forEach { device ->
             EntityRow(
-                icon = { EntityIcon(Icons.Outlined.Bluetooth, RowTone.NEUTRAL, imageUrl = device.iconUrl) },
+                icon = { EntityIcon(Icons.Outlined.Bluetooth, RowTone.NEUTRAL) },
                 title = device.productName ?: "Looking up device…",
                 state = "Bluetooth · ${device.rssi} dBm",
                 enabled = tappable,
@@ -324,7 +324,7 @@ private fun LivePairingRow(state: OnboardingUiState, viewModel: OnboardingViewMo
         else -> checkNotNull(state.hotspotMessage) { "Connecting without a message" }
     }
     EntityRow(
-        icon = { EntityIcon(icon, if (failed) RowTone.FAILED else RowTone.WORKING, imageUrl = state.pairingIconUrl, busy = !failed) },
+        icon = { EntityIcon(icon, if (failed) RowTone.FAILED else RowTone.WORKING, busy = !failed) },
         title = name,
         state = stateText,
         tone = if (failed) RowTone.FAILED else RowTone.WORKING,

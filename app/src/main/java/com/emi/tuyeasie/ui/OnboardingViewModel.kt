@@ -380,7 +380,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                         copy(
                             pairingKey = null,
                             pairingName = null,
-                            pairingIconUrl = null,
                             hotspotStatus = HotspotStatus.ERROR,
                             hotspotError = message,
                             hotspotMessage = null
@@ -401,10 +400,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
 
-            override fun onProductInfo(uuid: String, name: String, iconUrl: String) {
+            override fun onProductInfo(uuid: String, name: String) {
                 update {
                     copy(bleDevices = bleDevices.map {
-                        if (it.uuid == uuid) it.copy(productName = name, iconUrl = iconUrl) else it
+                        if (it.uuid == uuid) it.copy(productName = name) else it
                     })
                 }
                 val lookup = pendingLookupUuid == uuid
@@ -421,7 +420,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                         copy(
                             pairingKey = null,
                             pairingName = null,
-                            pairingIconUrl = null,
                             hotspotStatus = HotspotStatus.ERROR,
                             hotspotMessage = null
                         )
@@ -683,7 +681,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 copy(
                     pairingKey = uuid,
                     pairingName = "Bluetooth device",
-                    pairingIconUrl = null,
                     pairingBluetooth = true,
                     hotspotStatus = HotspotStatus.CONNECTING,
                     hotspotMessage = "Looking up device information…",
@@ -711,7 +708,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 copy(
                     pairingKey = null,
                     pairingName = null,
-                    pairingIconUrl = null,
                     hotspotStatus = HotspotStatus.READY,
                     cameraAccountDevice = device,
                     cameraEmail = "",
@@ -882,7 +878,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 stage = PairStage.PAIRING,
                 pairingKey = device.uuid,
                 pairingName = checkNotNull(device.productName) { "Bluetooth device ${device.uuid} has no product name" },
-                pairingIconUrl = device.iconUrl,
                 pairingBluetooth = true,
                 activationStatus = ActivationStatus.ACTIVATING,
                 activationError = null,
@@ -907,7 +902,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             copy(
                 pairingKey = ssid,
                 pairingName = ssid,
-                pairingIconUrl = null,
                 pairingBluetooth = false,
                 hotspotStatus = HotspotStatus.CONNECTING,
                 hotspotMessage = "Connecting to $ssid. Android may ask you to confirm the connection.",
@@ -930,7 +924,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 stage = PairStage.PAIRING,
                 pairingKey = MANUAL_PAIRING_KEY,
                 pairingName = "Current Wi-Fi hotspot",
-                pairingIconUrl = null,
                 pairingBluetooth = false,
                 activationStatus = ActivationStatus.ACTIVATING,
                 activationError = null,
@@ -947,7 +940,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 stage = PairStage.NEARBY,
                 pairingKey = null,
                 pairingName = null,
-                pairingIconUrl = null,
                 hotspotStatus = HotspotStatus.PREPARING,
                 activationReady = false,
                 hotspotMessage = "Requesting a fresh activation token…",
@@ -968,7 +960,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 stage = PairStage.NEARBY,
                 pairingKey = null,
                 pairingName = null,
-                pairingIconUrl = null,
                 hotspotStatus = HotspotStatus.READY,
                 hotspotMessage = if (failed) "Activation failed. Tap your device to try again."
                 else "Activation cancelled. Reconnect or try again.",
@@ -1202,7 +1193,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 stage = PairStage.NEARBY,
                 pairingKey = null,
                 pairingName = null,
-                pairingIconUrl = null,
                 activationStatus = ActivationStatus.IDLE,
                 activationProgress = null,
                 activationError = null
