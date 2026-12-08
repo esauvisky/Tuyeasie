@@ -136,7 +136,6 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                         localKey = it.localKey,
                         name = name,
                         productId = productId,
-                        protocolVersion = it.pv,
                         // Home-list beans leave `category` empty; `deviceCategory` carries the code (e.g. "sp").
                         category = it.deviceCategory,
                         ip = it.ip

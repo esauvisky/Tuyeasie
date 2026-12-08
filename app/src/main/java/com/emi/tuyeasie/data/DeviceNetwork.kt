@@ -139,6 +139,9 @@ enum class AddressSource(val label: String) {
 data class NetworkReport(
     val ip: String?,
     val addressSource: AddressSource?,
+    // The version the device announced in its Tuya LAN broadcast, or the one Tuya Local connected with when it
+    // announced none. Null until either is known.
+    val protocolVersion: String?,
     val scannedAt: Long,
     val openPorts: List<OpenPort>,
     val onvif: OnvifInfo?,

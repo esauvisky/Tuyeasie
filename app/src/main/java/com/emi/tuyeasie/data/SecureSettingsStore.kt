@@ -24,7 +24,6 @@ data class ActivatedDevice(
     val localKey: String,
     val name: String,
     val productId: String,
-    val protocolVersion: String?,
     val category: String?,
     val ip: String?
 )
@@ -435,6 +434,7 @@ class SecureSettingsStore(context: Context) {
         return NetworkReport(
             ip = json.optText("ip"),
             addressSource = json.optText("addressSource")?.let(AddressSource::valueOf),
+            protocolVersion = json.optText("protocolVersion"),
             scannedAt = json.getLong("scannedAt"),
             openPorts = (0 until ports.length()).map { index ->
                 val port = ports.getJSONObject(index)
@@ -469,6 +469,7 @@ class SecureSettingsStore(context: Context) {
         val json = JSONObject()
             .put("ip", report.ip ?: JSONObject.NULL)
             .put("addressSource", report.addressSource?.name ?: JSONObject.NULL)
+            .put("protocolVersion", report.protocolVersion.orNull())
             .put("scannedAt", report.scannedAt)
             .put("openPorts", JSONArray(report.openPorts.map {
                 JSONObject()
@@ -525,7 +526,6 @@ class SecureSettingsStore(context: Context) {
                     localKey = obj.getString("localKey"),
                     name = name,
                     productId = productId,
-                    protocolVersion = obj.optText("protocolVersion"),
                     category = obj.optText("category"),
                     ip = obj.optText("ip")
                 )
@@ -544,7 +544,6 @@ class SecureSettingsStore(context: Context) {
                 .put("homeName", device.homeName)
                 .put("iconUrl", device.iconUrl.orNull())
                 .put("localKey", device.activated.localKey)
-                .put("protocolVersion", device.activated.protocolVersion.orNull())
                 .put("category", device.activated.category.orNull())
                 .put("ip", device.activated.ip.orNull())
                 .put("dataPoints", writeDataPointSchemas(device.capabilities.dataPoints))

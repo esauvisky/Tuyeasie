@@ -48,6 +48,7 @@ import com.emi.tuyeasie.data.NEW_ACCOUNT_COUNTRY_CODE
 import com.emi.tuyeasie.data.TuyaActivationRepository
 import com.emi.tuyeasie.data.TuyaBleDevice
 import com.emi.tuyeasie.data.TuyaHotspot
+import com.emi.tuyeasie.data.TuyaLanScanner
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.deviceCapabilities
 import com.emi.tuyeasie.data.TuyaSdkException
@@ -133,6 +134,8 @@ data class OnboardingUiState(
     val showOnvifPassword: Boolean = false,
     val capabilities: DeviceCapabilities? = null,
     val integrationOptions: List<HaIntegrationOption> = emptyList(),
+    // What an add is doing right now, by integration key. Only the Tuya protocol steps report any.
+    val integrationProgress: Map<String, String> = emptyMap(),
     val tuyaRecommendation: TuyaRecommendation? = null,
     // The config-flow handlers Home Assistant had at the last scan; null when it was not asked.
     val homeAssistantHandlers: Set<String>? = null,
@@ -160,6 +163,7 @@ private fun OnboardingUiState.withoutDeviceState() = copy(
     integrationChooserVisible = false,
     chooserSelection = emptySet(),
     integrationOptions = emptyList(),
+    integrationProgress = emptyMap(),
     removingIntegrations = emptySet(),
     online = null,
     manualDataPoints = emptyMap(),
@@ -244,7 +248,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     localKey = device.localKey,
                     name = device.name.orEmpty(),
                     productId = device.productId.orEmpty(),
-                    protocolVersion = device.pv,
                     // DeviceBean leaves `category` empty for cameras; `deviceCategory` carries the code (e.g. "sp").
                     category = device.deviceCategory,
                     ip = device.ip
@@ -1148,7 +1151,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 update { copy(scanError = e.message) }
                 null
             }
-            val resolved = device.copy(ip = address?.ip ?: device.ip, protocolVersion = address?.protocolVersion ?: device.protocolVersion)
+            val resolved = device.copy(ip = address?.ip ?: device.ip)
             if (generation != importGeneration.get()) return@launch
             update {
                 copy(activatedDevice = resolved, capabilities = capabilities, onvifRecord = onvif,
@@ -1231,6 +1234,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         val report = NetworkReport(
             ip = address.ip,
             addressSource = address.source,
+            protocolVersion = address.protocolVersion,
             scannedAt = System.currentTimeMillis(),
             openPorts = ports,
             onvif = onvif,
@@ -1275,26 +1279,37 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 else buildIntegrationCatalog(capabilities, report, handlers, previous).also { store.saveIntegrationOptions(deviceId, it) }
             }
             if (scanGeneration.get() != generation) return@launch
-            // Tuya Local spends over three minutes cycling protocols on a device it cannot reach, longer than any
-            // request here waits, so it is only asked about a device whose Tuya port answered the scan.
+            // Tuya Local takes minutes to give up on a device it cannot reach, so it is only asked about a device
+            // whose Tuya port answered the scan.
             val tuyaPortOpen = report.openPorts.any { it.port == TUYA_LOCAL_PORT }
             val canProbe = handlers != null && IntegrationKeys.TUYA_LOCAL in handlers && capabilities.supportsTuyaLocal && report.ip != null && tuyaPortOpen
+            var protocolVersion = report.protocolVersion
             val probe = if (!canProbe) null else try {
-                updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
                 val device = checkNotNull(current.activatedDevice) { "Scan finished without an open device" }
-                withContext(Dispatchers.IO) { homeAssistantClient.probeTuyaLocal(device, checkNotNull(report.ip)) }
+                val progress = { text: String -> viewModelScope.launch { updateIfCurrent { copy(scanProgress = text) } }; Unit }
+                if (protocolVersion == null) protocolVersion = announcedProtocolVersion(deviceId, progress)
+                updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
+                val announced = protocolVersion
+                val result = withContext(Dispatchers.IO) {
+                    homeAssistantClient.probeTuyaLocal(device, checkNotNull(report.ip), announced, progress)
+                }
+                // For a device that announced nothing, the version Tuya Local connected with is the one to keep.
+                if (announced == null) protocolVersion = result.protocolVersion
+                result.probe
             } catch (e: HomeAssistantException) {
                 updateIfCurrent { copy(scanError = "Could not ask Tuya Local about a profile: ${homeAssistantMessage(e, settings)}") }
                 null
             }
             if (scanGeneration.get() != generation) return@launch
+            val versioned = report.copy(protocolVersion = protocolVersion)
+            if (versioned != report) withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, versioned) }
             val recommendation = if (handlers == null) null else recommendTuyaIntegration(capabilities, probe)
             val adopted = if (current.onvifRecord == null && matchedCredentials != null) {
                 withContext(Dispatchers.IO) { adoptScannedStreams(deviceId, address, report, matchedCredentials) }
             } else null
             updateIfCurrent {
                 copy(
-                    networkReport = report,
+                    networkReport = versioned,
                     online = if (report.openPorts.isEmpty()) null else true,
                     integrationOptions = options,
                     tuyaRecommendation = recommendation,
@@ -1364,7 +1379,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 launchNetworkScan(device.deviceId, capabilities, address)
                 return@launch
             }
-            val report = previous.copy(ip = address.ip, addressSource = address.source)
+            // An address found through ONVIF carries no protocol version; the device still speaks the one known before.
+            val report = previous.copy(ip = address.ip, addressSource = address.source,
+                protocolVersion = address.protocolVersion ?: previous.protocolVersion)
             withContext(Dispatchers.IO) { store.saveNetworkReport(device.deviceId, report) }
             val online = PortScanner.isOnline(report)
             updateIfCurrent { copy(networkReport = report, online = online, scanStatus = ScanStatus.IDLE, scanProgress = null) }
@@ -1536,12 +1553,23 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         updateIntegration(key) { adding }
         viewModelScope.launch {
             withContext(Dispatchers.IO) { store.updateIntegrationOption(device.deviceId, adding) }
+            val progress = { text: String ->
+                viewModelScope.launch {
+                    update { if (activatedDevice?.deviceId == device.deviceId) copy(integrationProgress = integrationProgress + (key to text)) else this }
+                }
+                Unit
+            }
             try {
+                val usesTuyaProtocol = key == IntegrationKeys.TUYA_LOCAL || key == IntegrationKeys.LOCAL_TUYA
+                val announced = if (usesTuyaProtocol && report.protocolVersion == null) announcedProtocolVersion(device.deviceId, progress) else null
+                if (announced != null) saveProtocolVersion(device.deviceId, announced)
+                val versioned = if (announced != null) report.copy(protocolVersion = announced) else report
+                update { copy(integrationProgress = integrationProgress - key) }
                 val record = current.onvifRecord
                 val association = withContext(Dispatchers.IO) {
                     val credentials = record?.let { Credentials(it.username, it.password) }
                         ?: preferredCredentials(device.deviceId) ?: Credentials.DEFAULT
-                    homeAssistantClient.addIntegration(option, device, report, credentials, capabilities.dataPoints)
+                    homeAssistantClient.addIntegration(option, device, versioned, credentials, capabilities.dataPoints, progress)
                 }
                 persistIntegrationSuccess(key, association)
             } catch (e: HomeAssistantException) {
@@ -1549,8 +1577,26 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     failIntegration(key, "Tuya Local has no profile for product ${device.productId}. Add Local Tuya instead.")
                     update { copy(tuyaRecommendation = TuyaRecommendation(IntegrationKeys.LOCAL_TUYA, "Tuya Local has no profile for this device.")) }
                 } else failIntegration(key, e.publicMessage)
+            } finally {
+                update { copy(integrationProgress = integrationProgress - key) }
             }
         }
+    }
+
+    // A scan saved before versions were recorded, or whose address came from ONVIF, has no protocol version, so the
+    // device is asked for it. Null when it stays silent; Tuya Local then tries each version in turn.
+    private suspend fun announcedProtocolVersion(deviceId: String, onProgress: (String) -> Unit): String? {
+        onProgress("Asking the device for its Tuya protocol version…")
+        return withContext(Dispatchers.IO) { TuyaLanScanner.findDevice(deviceId) }?.protocolVersion
+    }
+
+    // Applied to the report as it is now, not to a copy read earlier: a scan may have replaced it meanwhile.
+    private suspend fun saveProtocolVersion(deviceId: String, version: String) {
+        withContext(Dispatchers.IO) {
+            val saved = checkNotNull(store.loadNetworkReport(deviceId)) { "No saved scan for $deviceId" }
+            store.saveNetworkReport(deviceId, saved.copy(protocolVersion = version))
+        }
+        update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.copy(protocolVersion = version)) else this }
     }
 
     /** Asks whether to install the missing Tuya integrations, after checking whether Marketplace or HACS is available. */

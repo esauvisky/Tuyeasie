@@ -163,7 +163,8 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 title = option.label,
                 state = when {
                     beingRemoved -> "Removing…"
-                    option.status == IntegrationStatus.ADDING -> "Adding…"
+                    // Only the Tuya protocol steps report progress; every other add is a single request.
+                    option.status == IntegrationStatus.ADDING -> state.integrationProgress[option.key] ?: "Adding…"
                     option.status == IntegrationStatus.ADDED -> "Added to Home Assistant"
                     option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
                     option.key == state.tuyaRecommendation?.key -> "Recommended. ${checkNotNull(state.tuyaRecommendation).reason}"
@@ -361,7 +362,7 @@ private fun AdvancedCard(state: OnboardingUiState, viewModel: OnboardingViewMode
             CopyField("Device ID", device.deviceId) { copy("Tuya device ID", device.deviceId) }
             SecretField("Local key", device.localKey, state.showLocalKey, viewModel::toggleLocalKeyVisibility) { clipboard.setPrimaryClip(sensitiveClip("Tuya local key", device.localKey)) }
             CopyField("Product ID", device.productId) { copy("Tuya product ID", device.productId) }
-            device.protocolVersion?.let { CopyField("Protocol version", it) { copy("Tuya protocol version", it) } }
+            state.networkReport?.protocolVersion?.let { CopyField("Protocol version", it) { copy("Tuya protocol version", it) } }
             device.category?.let { CopyField("Category", it) { copy("Tuya category", it) } }
             // Tuya reports an empty MAC for some devices.
             state.capabilities?.mac?.takeIf { it.isNotBlank() }?.let { CopyField("MAC address", it) { copy("MAC address", it) } }

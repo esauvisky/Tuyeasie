@@ -51,12 +51,12 @@ class HomeAssistantClientTest {
             dp("5", "volume", "rw", "value", """{"min":0,"max":10,"step":1}"""),
             dp("6", "ptz_control", "rw", "raw", "{}", type = "raw")
         )
-        val device = ActivatedDevice("dev", "key", "Garage camera", "product", "2.2", "sp", null)
+        val device = ActivatedDevice("dev", "key", "Garage camera", "product", "sp", null)
 
-        val payload = HomeAssistantProtocol.localTuyaDevicePayload(device, "192.168.1.30", points)
+        val payload = HomeAssistantProtocol.localTuyaDevicePayload(device, "192.168.1.30", "2.2", points)
         assertEquals("auto", payload["protocol_version"])
         assertEquals("1,2,3,4,5,6", payload["manual_dps_strings"])
-        assertEquals("3.4", HomeAssistantProtocol.localTuyaDevicePayload(device.copy(protocolVersion = "3.4"), "h", points)["protocol_version"])
+        assertEquals("3.4", HomeAssistantProtocol.localTuyaDevicePayload(device, "h", "3.4", points)["protocol_version"])
 
         val entities = HomeAssistantProtocol.localTuyaEntities(points)
         assertEquals(listOf("switch", "binary_sensor", "select", "sensor", "number"), entities.map { it.platform })
@@ -162,5 +162,15 @@ class HomeAssistantClientTest {
             "camera.garage_3",
             HomeAssistantProtocol.freeEntityId("camera.garage", setOf("camera.garage", "camera.garage_2"))
         )
+    }
+
+    @Test
+    fun picksTuyaLocalProtocolVersions() {
+        val cycle = HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE
+        assertEquals(listOf("3.3", "3.5", "3.4", "3.1", "3.22", "3.42", "3.52", "3.2"), cycle)
+        assertEquals(cycle, HomeAssistantProtocol.tuyaLocalVersions(null, cycle))
+        assertEquals(listOf("3.3", "3.5", "3.4", "3.1"), HomeAssistantProtocol.tuyaLocalVersions(null, HomeAssistantProtocol.TUYA_LOCAL_FAST_PROTOCOLS))
+        assertEquals(listOf("3.5", "3.52"), HomeAssistantProtocol.tuyaLocalVersions("3.5", cycle))
+        assertEquals(listOf("3.1"), HomeAssistantProtocol.tuyaLocalVersions("3.1", cycle))
     }
 }

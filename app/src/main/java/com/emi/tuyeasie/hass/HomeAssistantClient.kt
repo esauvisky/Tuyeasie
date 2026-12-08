@@ -41,6 +41,9 @@ enum class HomeAssistantError {
 /** Tuya Local's answer for one device: a profile matched, none did, or Home Assistant could not reach the device. */
 enum class TuyaLocalProbe { MATCH, NO_MATCH, UNREACHABLE }
 
+/** A probe's answer and, when Tuya Local connected to the device during it, the protocol version that worked. */
+class TuyaLocalProbeResult(val probe: TuyaLocalProbe, val protocolVersion: String?)
+
 /** Store Home Assistant uses to install custom integrations: the built-in Marketplace (HA 2026.11+) or legacy HACS. */
 enum class IntegrationStore(val label: String) {
     MARKETPLACE("Marketplace"),
@@ -57,6 +60,9 @@ class HomeAssistantClient(
     private val settingsStore: SecureSettingsStore,
     private val httpClient: OkHttpClient = DEFAULT_HTTP_CLIENT
 ) {
+    // Tuya Local answers its connection form only after its own retries end. Against a device that accepts the
+    // connection but never replies, that measured 30 s for most versions, 60 s for 3.22/3.42/3.52 and 395 s for 3.2.
+    private val tuyaLocalConnectClient: OkHttpClient = httpClient.newBuilder().readTimeout(480, TimeUnit.SECONDS).build()
 
     fun availableFlowHandlers(): Set<String> {
         val response = httpRequest("GET", "/api/config/config_entries/flow_handlers", null)
@@ -126,11 +132,12 @@ class HomeAssistantClient(
         device: ActivatedDevice,
         report: NetworkReport,
         credentials: Credentials?,
-        dataPoints: List<TuyaDataPointSchema>
+        dataPoints: List<TuyaDataPointSchema>,
+        onProgress: (String) -> Unit
     ): HaEntryAssociation {
         val entryId = when (option.key) {
-            IntegrationKeys.TUYA_LOCAL -> addTuyaLocal(device, checkNotNull(report.ip) { "Tuya Local needs a LAN address" })
-            IntegrationKeys.LOCAL_TUYA -> addLocalTuya(device, checkNotNull(report.ip) { "Local Tuya needs a LAN address" }, dataPoints)
+            IntegrationKeys.TUYA_LOCAL -> addTuyaLocal(device, checkNotNull(report.ip) { "Tuya Local needs a LAN address" }, report.protocolVersion, onProgress)
+            IntegrationKeys.LOCAL_TUYA -> addLocalTuya(device, checkNotNull(report.ip) { "Local Tuya needs a LAN address" }, report.protocolVersion, dataPoints)
             "onvif" -> {
                 val service = checkNotNull(report.onvif) { "No ONVIF service probe result is available" }
                 val uri = java.net.URI(service.serviceUrl)
@@ -168,9 +175,14 @@ class HomeAssistantClient(
      * Asks Tuya Local whether it has a profile for the device without adding anything: the flow connects to the
      * device and matches its data points, then is deleted before a profile is chosen.
      */
-    fun probeTuyaLocal(device: ActivatedDevice, host: String): TuyaLocalProbe = withVerifiedSession { session ->
+    fun probeTuyaLocal(
+        device: ActivatedDevice,
+        host: String,
+        lanProtocolVersion: String?,
+        onProgress: (String) -> Unit
+    ): TuyaLocalProbeResult = withVerifiedSession { session ->
         validateDevice(device)
-        if (findTuyaLocalEntryId(session, device.deviceId) != null) return@withVerifiedSession TuyaLocalProbe.MATCH
+        if (findTuyaLocalEntryId(session, device.deviceId) != null) return@withVerifiedSession TuyaLocalProbeResult(TuyaLocalProbe.MATCH, null)
         dropTuyaLocalDiscoveries(session, device.deviceId, host)
         var step = postFlow("/api/config/config_entries/flow", mapOf("handler" to IntegrationKeys.TUYA_LOCAL))
         val flowId = step.getString("flow_id") ?: throw invalidResponse("Home Assistant returned no Tuya Local flow ID.")
@@ -180,25 +192,28 @@ class HomeAssistantClient(
                 step = postFlow(flowPath, mapOf("setup_mode" to "manual"))
             }
             requireFlowStep(step, "local")
-            val protocolVersion = device.protocolVersion?.trim()?.takeIf { HomeAssistantProtocol.isSupportedProtocolVersion(it) } ?: "auto"
-            step = postFlow(flowPath, mapOf(
-                "device_id" to device.deviceId, "host" to host, "local_key" to device.localKey,
-                "protocol_version" to protocolVersion, "poll_only" to false
-            ))
+            val (connected, protocolVersion) = connectTuyaLocal(
+                flowPath,
+                mapOf("device_id" to device.deviceId, "host" to host, "local_key" to device.localKey, "poll_only" to false),
+                lanProtocolVersion,
+                // A probe runs unasked during a scan, so it skips the versions that take a minute or more to fail.
+                HomeAssistantProtocol.TUYA_LOCAL_FAST_PROTOCOLS,
+                onProgress
+            )
+            step = connected
             // A flow that ends by itself (an abort) is already gone; one still showing a form is deleted below.
+            // Both aborts come after Tuya Local's connection test passed.
             if (step.getString("type") == "abort") {
                 return@withVerifiedSession when (step.getString("reason")) {
-                    "not_supported" -> TuyaLocalProbe.NO_MATCH
-                    "already_configured" -> TuyaLocalProbe.MATCH
+                    "not_supported" -> TuyaLocalProbeResult(TuyaLocalProbe.NO_MATCH, protocolVersion)
+                    "already_configured" -> TuyaLocalProbeResult(TuyaLocalProbe.MATCH, protocolVersion)
                     else -> throw flowFailure(step)
                 }
             }
+            if (tuyaLocalConnectionFailed(step)) return@withVerifiedSession TuyaLocalProbeResult(TuyaLocalProbe.UNREACHABLE, null)
             val stepId = step.getString("step_id")
-            if (stepId == "local" && step.getJSONObject("errors")?.getString("base") == "connection") {
-                return@withVerifiedSession TuyaLocalProbe.UNREACHABLE
-            }
             if (stepId != "select_type" && stepId != "select_type_auto_detected") throw flowFailure(step)
-            if (extractDefaultType(step) == null) TuyaLocalProbe.NO_MATCH else TuyaLocalProbe.MATCH
+            TuyaLocalProbeResult(if (extractDefaultType(step) == null) TuyaLocalProbe.NO_MATCH else TuyaLocalProbe.MATCH, protocolVersion)
         } finally {
             if (step.getString("type") == "form") httpRequest("DELETE", flowPath, null)
         }
@@ -297,14 +312,16 @@ class HomeAssistantClient(
         )
     }
 
-    private fun addTuyaLocal(device: ActivatedDevice, host: String): String = withVerifiedSession { session ->
+    private fun addTuyaLocal(
+        device: ActivatedDevice,
+        host: String,
+        lanProtocolVersion: String?,
+        onProgress: (String) -> Unit
+    ): String = withVerifiedSession { session ->
         validateDevice(device)
-        val protocolVersion = device.protocolVersion?.trim()
-            ?.takeIf { HomeAssistantProtocol.isSupportedProtocolVersion(it) }
-            ?: "auto"
         val existingId = findTuyaLocalEntryId(session, device.deviceId)
         if (existingId != null) {
-            updateTuyaLocalOptions(existingId, host, device.localKey, protocolVersion)
+            updateTuyaLocalOptions(existingId, host, device.localKey, lanProtocolVersion, onProgress)
             session.callCommand("config_entries/update", mapOf("entry_id" to existingId, "title" to device.name))
             return@withVerifiedSession awaitLoadedEntry(session, device)
         }
@@ -317,16 +334,14 @@ class HomeAssistantClient(
             step = postFlow(flowPath, mapOf("setup_mode" to "manual"))
         }
         requireFlowStep(step, "local")
-        step = postFlow(
+        step = connectTuyaLocal(
             flowPath,
-            mapOf(
-                "device_id" to device.deviceId,
-                "host" to host,
-                "local_key" to device.localKey,
-                "protocol_version" to protocolVersion,
-                "poll_only" to false
-            )
-        )
+            mapOf("device_id" to device.deviceId, "host" to host, "local_key" to device.localKey, "poll_only" to false),
+            lanProtocolVersion,
+            HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE,
+            onProgress
+        ).first
+        if (tuyaLocalConnectionFailed(step)) throw tuyaLocalUnreachable(host, lanProtocolVersion)
         if (step.getString("type") == "abort") {
             if (step.getString("reason") == "not_supported") {
                 throw HomeAssistantException(
@@ -371,7 +386,7 @@ class HomeAssistantClient(
      * Adds the device to a Local Tuya hub entry, creating a cloud-less hub when there is none, with one entity per
      * data point. Local Tuya has no device profiles, so the entities come from the Tuya schema the app already has.
      */
-    private fun addLocalTuya(device: ActivatedDevice, host: String, dataPoints: List<TuyaDataPointSchema>): String {
+    private fun addLocalTuya(device: ActivatedDevice, host: String, lanProtocolVersion: String?, dataPoints: List<TuyaDataPointSchema>): String {
         val entities = HomeAssistantProtocol.localTuyaEntities(dataPoints)
         if (entities.isEmpty()) {
             throw HomeAssistantException(HomeAssistantError.UNSUPPORTED_PROFILE, "None of this device's data points can become a Local Tuya entity.")
@@ -386,7 +401,7 @@ class HomeAssistantClient(
         // "..." is Local Tuya's "Add Device Manually" choice, which takes the address and key instead of a scan result.
         step = postFlow(flowPath, mapOf("selected_device" to "..."))
         requireFlowStep(step, "configure_device")
-        step = postFlow(flowPath, HomeAssistantProtocol.localTuyaDevicePayload(device, host, dataPoints))
+        step = postFlow(flowPath, HomeAssistantProtocol.localTuyaDevicePayload(device, host, lanProtocolVersion, dataPoints))
         if (step.getString("step_id") == "configure_device") throw localTuyaConnectFailure(step, host)
         requireMenu(step, "device_setup_method")
         step = postFlow(flowPath, mapOf("next_step_id" to "pick_entity_type"))
@@ -521,24 +536,62 @@ class HomeAssistantClient(
         entryId: String,
         host: String,
         localKey: String,
-        protocolVersion: String
+        lanProtocolVersion: String?,
+        onProgress: (String) -> Unit
     ) {
         val start = postFlow("/api/config/config_entries/options/flow", mapOf("handler" to entryId))
         requireFlowStep(start, "user")
         val flowId = start.getString("flow_id")
             ?: throw invalidResponse("Home Assistant returned no Tuya Local options flow ID.")
-        val result = postFlow(
+        val result = connectTuyaLocal(
             "/api/config/config_entries/options/flow/$flowId",
-            mapOf(
-                "local_key" to localKey,
-                "host" to host,
-                "protocol_version" to protocolVersion,
-                "poll_only" to false
-            )
-        )
+            mapOf("local_key" to localKey, "host" to host, "poll_only" to false),
+            lanProtocolVersion,
+            HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE,
+            onProgress
+        ).first
+        if (tuyaLocalConnectionFailed(result)) throw tuyaLocalUnreachable(host, lanProtocolVersion)
         if (result.getString("type") != "create_entry") {
             throw flowFailure(result)
         }
+    }
+
+    /**
+     * Posts a Tuya Local connection form once per candidate version until one connects, and returns the last response
+     * with the version it was sent with. Tuya Local's own "auto" tries every version inside a single request, which
+     * outlasts any HTTP read timeout for the later versions, so it is never sent.
+     */
+    private fun connectTuyaLocal(
+        flowPath: String,
+        fields: Map<String, Any?>,
+        lanProtocolVersion: String?,
+        versionsWhenUnknown: List<String>,
+        onProgress: (String) -> Unit
+    ): Pair<JSONObject, String> {
+        val versions = HomeAssistantProtocol.tuyaLocalVersions(lanProtocolVersion, versionsWhenUnknown)
+        lateinit var attempt: Pair<JSONObject, String>
+        for ((index, version) in versions.withIndex()) {
+            if (lanProtocolVersion == null) {
+                onProgress("The device did not announce its protocol version. Tuya Local is trying $version (${index + 1} of ${versions.size})…")
+            } else if (index > 0) {
+                onProgress("Protocol $lanProtocolVersion did not connect. Tuya Local is trying its $version variant…")
+            }
+            attempt = postFlow(flowPath, fields + ("protocol_version" to version), tuyaLocalConnectClient) to version
+            if (!tuyaLocalConnectionFailed(attempt.first)) break
+        }
+        return attempt
+    }
+
+    // Tuya Local shows its connection form again with this error when its connection test fails.
+    private fun tuyaLocalConnectionFailed(step: JSONObject): Boolean =
+        step.getString("type") == "form" && step.getJSONObject("errors")?.getString("base") == "connection"
+
+    private fun tuyaLocalUnreachable(host: String, lanProtocolVersion: String?): HomeAssistantException {
+        val tried = HomeAssistantProtocol.tuyaLocalVersions(lanProtocolVersion, HomeAssistantProtocol.TUYA_LOCAL_PROTOCOL_CYCLE)
+        return HomeAssistantException(
+            HomeAssistantError.SERVER_ERROR,
+            "Tuya Local could not connect to the device at $host with protocol ${tried.joinToString(", ")}. Check that Home Assistant can reach the device."
+        )
     }
 
     private fun extractDefaultType(step: JSONObject): String? {
@@ -895,8 +948,8 @@ class HomeAssistantClient(
         )
     }
 
-    private fun postFlow(path: String, body: Map<String, Any?>): JSONObject {
-        val text = httpRequest("POST", path, JSON.toJSONString(body))
+    private fun postFlow(path: String, body: Map<String, Any?>, client: OkHttpClient = httpClient): JSONObject {
+        val text = httpRequest("POST", path, JSON.toJSONString(body), client)
         return try {
             JSON.parseObject(text)
         } catch (e: JSONException) {
@@ -908,7 +961,7 @@ class HomeAssistantClient(
         } ?: throw invalidResponse("Home Assistant returned an empty response.")
     }
 
-    private fun httpRequest(method: String, path: String, jsonBody: String?): String {
+    private fun httpRequest(method: String, path: String, jsonBody: String?, client: OkHttpClient = httpClient): String {
         val settings = settingsStore.loadSettings()
         if (settings.hassUrl.isBlank() || settings.adminToken.isBlank()) {
             throw HomeAssistantException(
@@ -934,7 +987,7 @@ class HomeAssistantClient(
         builder.header("Authorization", "Bearer ${settings.adminToken}")
         builder.method(method, jsonBody?.toRequestBody("application/json".toMediaType()))
         try {
-            httpClient.newCall(builder.build()).execute().use { response ->
+            client.newCall(builder.build()).execute().use { response ->
                 if (response.code == 401) throw serverError("unauthorized")
                 if (response.code != 200 && response.code != 201) {
                     throw HomeAssistantException(
@@ -1285,19 +1338,29 @@ internal object HomeAssistantProtocol {
             (octets[0] == 192 && octets[1] == 168)
     }
 
-    fun isSupportedProtocolVersion(value: String): Boolean =
-        SUPPORTED_PROTOCOL_VERSION.matches(value)
+    // Most common first. Each of these fails within 30 s.
+    val TUYA_LOCAL_FAST_PROTOCOLS = listOf("3.3", "3.5", "3.4", "3.1")
+
+    // Tuya Local's names for 3.3, 3.4 and 3.5 with "device22" detection on, which some devices need.
+    private val TUYA_LOCAL_DEVICE22_VARIANT = mapOf("3.3" to "3.22", "3.4" to "3.42", "3.5" to "3.52")
+
+    // 3.2 is last because Tuya Local takes minutes to give up on it.
+    val TUYA_LOCAL_PROTOCOL_CYCLE = TUYA_LOCAL_FAST_PROTOCOLS + TUYA_LOCAL_DEVICE22_VARIANT.values + "3.2"
+
+    /** The versions to send to Tuya Local, in order: a known version and its device22 variant, or `whenUnknown`. */
+    fun tuyaLocalVersions(lanProtocolVersion: String?, whenUnknown: List<String>): List<String> =
+        if (lanProtocolVersion == null) whenUnknown else listOfNotNull(lanProtocolVersion, TUYA_LOCAL_DEVICE22_VARIANT[lanProtocolVersion])
 
     // Local Tuya tries each version in turn for "auto", and gives up on the first one that errors.
     private val LOCAL_TUYA_PROTOCOLS = setOf("3.1", "3.2", "3.3", "3.4", "3.5")
 
     /** Every data point is listed by hand, so the ones the device has not reported yet can still get an entity. */
-    fun localTuyaDevicePayload(device: ActivatedDevice, host: String, dataPoints: List<TuyaDataPointSchema>): Map<String, Any?> = linkedMapOf(
+    fun localTuyaDevicePayload(device: ActivatedDevice, host: String, lanProtocolVersion: String?, dataPoints: List<TuyaDataPointSchema>): Map<String, Any?> = linkedMapOf(
         "friendly_name" to device.name,
         "host" to host,
         "device_id" to device.deviceId,
         "local_key" to device.localKey,
-        "protocol_version" to (device.protocolVersion?.takeIf { it in LOCAL_TUYA_PROTOCOLS } ?: "auto"),
+        "protocol_version" to (lanProtocolVersion?.takeIf { it in LOCAL_TUYA_PROTOCOLS } ?: "auto"),
         "enable_debug" to false,
         "manual_dps_strings" to dataPoints.joinToString(",") { it.id }
     )
@@ -1417,8 +1480,6 @@ internal object HomeAssistantProtocol {
     private fun onvifErrorDetail(response: JSONObject, key: Any?): String =
         response.getJSONObject("description_placeholders")?.getString("error")
             ?: throw invalidResponse("Home Assistant returned the ONVIF $key error without its detail.")
-
-    private val SUPPORTED_PROTOCOL_VERSION = Regex("3\\.\\d+")
 }
 
 internal fun serverError(code: String?, message: String? = null): HomeAssistantException = when (code) {
