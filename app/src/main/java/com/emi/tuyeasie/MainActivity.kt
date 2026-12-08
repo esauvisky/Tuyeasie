@@ -145,7 +145,7 @@ class MainActivity : ComponentActivity() {
                         Tab.PAIR -> PairScreen(state, viewModel, onOpenWifiSettings = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }, padding = padding)
                         Tab.DEVICES -> DevicesScreen(
                             viewModel = myDevicesViewModel,
-                            configureEnabled = !state.busy,
+                            configureEnabled = !state.pairingActive,
                             onConfigureDevice = { account, device ->
                                 viewModel.openDeviceSetup(device.activated, device.capabilities, account.account)
                             },

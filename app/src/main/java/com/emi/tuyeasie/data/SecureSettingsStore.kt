@@ -322,13 +322,13 @@ class SecureSettingsStore(context: Context) {
             fun JSONObject.optText(key: String): String? = if (isNull(key)) null else getString(key)
             // 2.0.0 also stored detected-but-unaddable options as REMOVED; those are no longer tracked.
             return (0 until array.length()).map(array::getJSONObject).filter { it.getString("status") != "REMOVED" }.map { item ->
-                // ADDING is transient in-memory work; if an earlier run died mid-add, recover to AVAILABLE on load.
-                val rawStatus = IntegrationStatus.valueOf(item.getString("status"))
+                // Builds from earlier today persisted an in-progress "ADDING"; that add never finished.
+                val rawStatus = item.getString("status").let { if (it == "ADDING") IntegrationStatus.AVAILABLE else IntegrationStatus.valueOf(it) }
                 HaIntegrationOption(
                     key = item.getString("key"),
                     label = item.getString("label"),
                     handler = item.optText("handler"),
-                    status = if (rawStatus == IntegrationStatus.ADDING) IntegrationStatus.AVAILABLE else rawStatus,
+                    status = rawStatus,
                     entryId = item.optText("entryId"),
                     deviceRegistryId = item.optText("deviceRegistryId"),
                     openUrl = item.optText("openUrl"),
@@ -470,9 +470,10 @@ class SecureSettingsStore(context: Context) {
             },
             onvifError = json.optText("onvifError"),
             portScanStreams = streams(json.getJSONArray("portScanStreams")),
+            // Absent or null: Tuya Local has not been asked about this device yet.
             tuyaLocalProfiles = json.optJSONArray("tuyaLocalProfiles")?.let { array ->
                 (0 until array.length()).map { readProfileOption(array.getJSONObject(it)) }
-            } ?: emptyList()
+            }
         )
     }
 
@@ -512,7 +513,7 @@ class SecureSettingsStore(context: Context) {
             }.orNull())
             .put("onvifError", report.onvifError.orNull())
             .put("portScanStreams", streams(report.portScanStreams))
-            .put("tuyaLocalProfiles", JSONArray(report.tuyaLocalProfiles.map(::writeProfileOption)))
+            .put("tuyaLocalProfiles", report.tuyaLocalProfiles?.let { JSONArray(it.map(::writeProfileOption)) } ?: JSONObject.NULL)
         val committed = preferences.edit().putString(KEY_NETWORK_PREFIX + deviceId, json.toString()).commit()
         check(committed) { "Unable to persist network report" }
     }

@@ -53,7 +53,7 @@ data class DeviceCapabilities(
         )
     }
 }
-enum class IntegrationStatus { AVAILABLE, ADDING, ADDED, FAILED }
+enum class IntegrationStatus { AVAILABLE, ADDED, FAILED }
 
 object IntegrationKeys {
     const val TUYA_LOCAL = "tuya_local"
@@ -158,5 +158,6 @@ data class NetworkReport(
     val onvif: OnvifInfo?,
     val onvifError: String?,
     val portScanStreams: List<DetectedStream>,
-    val tuyaLocalProfiles: List<TuyaLocalProfileOption> = emptyList()
+    // Null until Tuya Local has been asked about this device; empty when it had no matching profile.
+    val tuyaLocalProfiles: List<TuyaLocalProfileOption>? = null
 )

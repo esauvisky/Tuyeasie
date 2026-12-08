@@ -29,12 +29,13 @@ object PortScanner {
     private const val ONLINE_TIMEOUT_MS = 1000
 
     /**
-     * Scans all TCP ports. Common device ports run first in a gentle 16-way batch so tiny IoT TCP stacks don't drop
-     * SYNs under the 512-way sweep that follows. [onProgress] and [onPortFound] are called from scanner threads.
+     * Scans the known device ports in a gentle 16-way batch, so tiny IoT TCP stacks don't drop SYNs. When [deep], a
+     * 512-way sweep of every other port follows. [onProgress] and [onPortFound] are called from scanner threads.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun scan(
         ip: String,
+        deep: Boolean,
         onProgress: (done: Int, total: Int) -> Unit,
         onPortFound: (OpenPort) -> Unit = {}
     ): List<OpenPort> {
@@ -51,6 +52,7 @@ object PortScanner {
                 }.awaitAll().filterNotNull()
             }
         }
+        if (!deep) return foundKnown.sortedBy { it.port }
         onProgress(done.get(), LAST_PORT)
         val foundRest = withContext(Dispatchers.IO.limitedParallelism(512)) {
             coroutineScope {
@@ -162,6 +164,7 @@ object PortScanner {
         1883 to Known("MQTT", "MQTT broker"),
         1935 to Known("RTMP", "Video stream (RTMP)"),
         2000 to Known("Vendor", "Vendor control port"),
+        2020 to Known("ONVIF", "ONVIF camera control"),
         3000 to Known("HTTP", "Web page"),
         5000 to Known("ONVIF/HTTP", "Web page or ONVIF"),
         5353 to Known("mDNS", "Network discovery (mDNS)"),
@@ -188,6 +191,9 @@ object PortScanner {
     /** [OpenPort.description] names what answered; [OpenPort.detail] is what the probe learned about it. */
     private fun identify(ip: String, port: Int): OpenPort {
         val known = knownPorts[port]
+        // Every device scanned here is a Tuya device, so its Tuya port is Tuya. Probing it with banner, RTSP and HTTP
+        // requests would only spend the single local connection most Tuya devices accept.
+        if (known?.label == "Tuya") return OpenPort(port, known.label, known.name, null)
         // Only a probe confirms a protocol; the port number alone is a hint.
         val fallbackService = if (known != null) "${known.label} (unconfirmed)" else "Unknown"
 
