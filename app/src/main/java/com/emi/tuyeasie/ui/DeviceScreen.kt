@@ -33,6 +33,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -74,7 +75,10 @@ fun DeviceScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, onOpe
     var renameOpen by remember { mutableStateOf(false) }
     var dataPointsOpen by rememberSaveable(device.deviceId) { mutableStateOf(false) }
     if (dataPointsOpen) {
-        DataPointsScreen(state, viewModel) { dataPointsOpen = false }
+        DataPointsScreen(state, viewModel) {
+            dataPointsOpen = false
+            viewModel.quickRefreshDevice()
+        }
         return
     }
     BackHandler { if (!busy) viewModel.closeDeviceScreen() }
@@ -158,9 +162,6 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 CardAction("Settings", onOpenSettings)
             }
         }
-        if (state.scanStatus == ScanStatus.SCANNING && state.integrationOptions.isEmpty()) {
-            StatusLine(checkNotNull(state.scanProgress) { "Scan is active without progress" }, busy = true)
-        }
         if (state.integrationOptions.isEmpty() && state.scanStatus == ScanStatus.IDLE) CardText("Nothing on this device can be added to Home Assistant.")
         state.integrationOptions.forEach { option ->
             val tone = when (option.status) {
@@ -170,16 +171,17 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 IntegrationStatus.AVAILABLE -> RowTone.NEUTRAL
             }
             val beingRemoved = option.key in state.removingIntegrations
+            val recommended = option.status == IntegrationStatus.AVAILABLE && option.key == state.tuyaRecommendation?.key
             EntityRow(
                 icon = { EntityIcon(categoryIcon(state.activatedDevice?.category), tone, busy = beingRemoved || option.status == IntegrationStatus.ADDING) },
-                title = option.label,
+                title = if (recommended) "${option.label} (Recommended)" else option.label,
                 state = when {
                     beingRemoved -> "Removing…"
                     // Only the Tuya protocol steps report progress; every other add is a single request.
                     option.status == IntegrationStatus.ADDING -> state.integrationProgress[option.key] ?: "Adding…"
                     option.status == IntegrationStatus.ADDED -> option.profile?.let { "Added · ${it.label}" } ?: "Added to Home Assistant"
                     option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
-                    option.key == state.tuyaRecommendation?.key -> "Recommended. ${checkNotNull(state.tuyaRecommendation).reason}"
+                    recommended -> checkNotNull(state.tuyaRecommendation).reason
                     else -> "Not added"
                 },
                 tone = tone,
@@ -211,7 +213,6 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
         }
-        state.scanError?.let { InlineError(it) }
     }
     if (state.integrationChooserVisible) IntegrationChooserDialog(state, viewModel)
     if (pickingProfile) {
@@ -254,8 +255,8 @@ private fun MissingRecommendationRow(state: OnboardingUiState, viewModel: Onboar
     if (recommendation.key in handlers) return
     EntityRow(
         icon = { EntityIcon(categoryIcon(state.activatedDevice?.category), RowTone.NEUTRAL) },
-        title = checkNotNull(TUYA_INTEGRATION_LABELS[recommendation.key]) { "No label for ${recommendation.key}" },
-        state = "Recommended. ${recommendation.reason} Not installed in Home Assistant."
+        title = "${checkNotNull(TUYA_INTEGRATION_LABELS[recommendation.key]) { "No label for ${recommendation.key}" }} (Recommended)",
+        state = "${recommendation.reason} · Not installed"
     ) {
         CardAction("Install", { viewModel.offerInstall(listOf(recommendation.key)) }, enabled = state.installProgress == null)
     }
@@ -441,18 +442,37 @@ private fun NetworkCard(state: OnboardingUiState, viewModel: OnboardingViewModel
     val report = state.networkReport
     val scanning = state.scanStatus == ScanStatus.SCANNING
     HaCard(title = "Network", actions = { CardAction(if (report == null) "Scan" else "Rescan", viewModel::rescanNetwork, enabled = !scanning) }) {
-        if (scanning) StatusLine(checkNotNull(state.scanProgress) { "Scanning without progress" }, busy = true)
+        if (scanning) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val fraction = state.scanFraction
+                if (fraction != null) {
+                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Text(
+                    checkNotNull(state.scanProgress) { "Scanning without progress" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
         state.scanError?.let { InlineError(it) }
         if (report == null) {
             if (!scanning && state.scanError == null) CardText("Not scanned yet.")
             return@HaCard
         }
-        val now = System.currentTimeMillis()
-        CardText(
-            if (now - report.scannedAt < DateUtils.MINUTE_IN_MILLIS) "Ports last scanned less than a minute ago."
-            else "Ports last scanned ${DateUtils.getRelativeTimeSpanString(report.scannedAt, now, DateUtils.MINUTE_IN_MILLIS)}."
-        )
-        if (report.openPorts.isEmpty()) CardText("No open TCP ports.")
+        if (!scanning) {
+            val now = System.currentTimeMillis()
+            CardText(
+                if (now - report.scannedAt < DateUtils.MINUTE_IN_MILLIS) "Ports last scanned less than a minute ago."
+                else "Ports last scanned ${DateUtils.getRelativeTimeSpanString(report.scannedAt, now, DateUtils.MINUTE_IN_MILLIS)}."
+            )
+            if (report.openPorts.isEmpty()) CardText("No open TCP ports.")
+        }
         report.openPorts.forEach { port ->
             EntityRow(
                 icon = { EntityIcon(Icons.Outlined.Lan, RowTone.NEUTRAL) },

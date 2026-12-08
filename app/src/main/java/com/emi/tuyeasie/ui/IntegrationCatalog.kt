@@ -8,15 +8,18 @@ import com.emi.tuyeasie.data.NetworkReport
 import com.emi.tuyeasie.hass.HomeAssistantProtocol
 import com.emi.tuyeasie.hass.TuyaLocalProbe
 
+private const val TUYA_LOCAL_TCP_PORT = 6668
+
 /**
  * The integrations this device can be added to Home Assistant as: the scan found the service, Tuyeasie has an
- * adapter for it, and Home Assistant has the config flow installed. Entries already added or failed stay listed.
+ * adapter for it, and Home Assistant has the config flow installed. Already-added (or in-flight) entries stay listed
+ * even if their port disappears; un-added or failed ones are hidden when their required port/service is gone.
  */
 fun buildIntegrationCatalog(capabilities: DeviceCapabilities, report: NetworkReport?, handlers: Set<String>, previous: List<HaIntegrationOption>): List<HaIntegrationOption> {
     val oldByKey = previous.associateBy { it.key }
     val candidates = linkedMapOf<String, Pair<String, String>>()
     if (report != null) {
-        if (capabilities.supportsTuyaLocal) {
+        if (capabilities.supportsTuyaLocal && report.openPorts.any { it.port == TUYA_LOCAL_TCP_PORT }) {
             candidates[IntegrationKeys.TUYA_LOCAL] = "Tuya Local" to IntegrationKeys.TUYA_LOCAL
             candidates[IntegrationKeys.LOCAL_TUYA] = "Local Tuya" to IntegrationKeys.LOCAL_TUYA
         }
@@ -26,12 +29,13 @@ fun buildIntegrationCatalog(capabilities: DeviceCapabilities, report: NetworkRep
         }
     }
     val addable = candidates.filterValues { (_, handler) -> handler in handlers }
-    val kept = previous.filter { it.status == IntegrationStatus.ADDED || it.status == IntegrationStatus.FAILED }.map { it.key }
+    val kept = previous.filter { it.status == IntegrationStatus.ADDED || it.status == IntegrationStatus.ADDING }.map { it.key }
     return (addable.keys + kept).distinct().map { key ->
         val old = oldByKey[key]
         val (label, handler) = addable[key] ?: checkNotNull(old) { "No previous entry for $key" }.let { it.label to it.handler }
         val status = when (old?.status) {
             IntegrationStatus.ADDED -> IntegrationStatus.ADDED
+            IntegrationStatus.ADDING -> IntegrationStatus.ADDING
             IntegrationStatus.FAILED -> IntegrationStatus.FAILED
             else -> IntegrationStatus.AVAILABLE
         }
@@ -53,11 +57,11 @@ val TUYA_INTEGRATION_LABELS = mapOf(IntegrationKeys.TUYA_LOCAL to "Tuya Local", 
 fun recommendTuyaIntegration(capabilities: DeviceCapabilities, probe: TuyaLocalProbe?): TuyaRecommendation? {
     if (!capabilities.supportsTuyaLocal) return null
     if (capabilities.dataPoints.any { it.code == HomeAssistantProtocol.IR_SEND_CODE }) {
-        return TuyaRecommendation(IntegrationKeys.LOCAL_TUYA, "Only Local Tuya can learn and send IR codes with it.")
+        return TuyaRecommendation(IntegrationKeys.LOCAL_TUYA, "Supports learning and sending IR codes")
     }
     return when (probe) {
-        TuyaLocalProbe.MATCH -> TuyaRecommendation(IntegrationKeys.TUYA_LOCAL, "Tuya Local has a profile for this device.")
-        TuyaLocalProbe.NO_MATCH -> TuyaRecommendation(IntegrationKeys.LOCAL_TUYA, "Tuya Local has no profile for this device.")
+        TuyaLocalProbe.MATCH -> TuyaRecommendation(IntegrationKeys.TUYA_LOCAL, "Device profile available")
+        TuyaLocalProbe.NO_MATCH -> TuyaRecommendation(IntegrationKeys.LOCAL_TUYA, "Uses device data points")
         TuyaLocalProbe.UNREACHABLE, null -> null
     }
 }

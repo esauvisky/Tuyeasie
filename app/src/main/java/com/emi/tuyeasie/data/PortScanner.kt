@@ -28,32 +28,70 @@ object PortScanner {
     private const val PROGRESS_STEP = 500
     private const val ONLINE_TIMEOUT_MS = 1000
 
-    /** [onProgress] is called from scanner threads. */
+    /**
+     * Scans all TCP ports. Common device ports run first in a gentle 16-way batch so tiny IoT TCP stacks don't drop
+     * SYNs under the 512-way sweep that follows. [onProgress] and [onPortFound] are called from scanner threads.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
-    suspend fun scan(ip: String, onProgress: (done: Int, total: Int) -> Unit): List<OpenPort> =
-        withContext(Dispatchers.IO.limitedParallelism(512)) {
+    suspend fun scan(
+        ip: String,
+        onProgress: (done: Int, total: Int) -> Unit,
+        onPortFound: (OpenPort) -> Unit = {}
+    ): List<OpenPort> {
+        val done = AtomicInteger()
+        val foundKnown = withContext(Dispatchers.IO.limitedParallelism(16)) {
             coroutineScope {
-                val done = AtomicInteger()
-                // Each open port is identified as soon as it is found, while the rest of the sweep is still running.
-                (1..LAST_PORT).map { port ->
+                knownPorts.keys.map { port ->
                     async {
-                        val isOpen = try {
-                            Socket().use { it.connect(InetSocketAddress(ip, port), CONNECT_TIMEOUT_MS) }
-                            true
-                        } catch (e: ConnectException) {
-                            false
-                        } catch (e: SocketTimeoutException) {
-                            false
-                        } catch (e: NoRouteToHostException) {
-                            false
-                        }
-                        val count = done.incrementAndGet()
-                        if (count % PROGRESS_STEP == 0 || count == LAST_PORT) onProgress(count, LAST_PORT)
-                        if (isOpen) identify(ip, port) else null
+                        val open = probePort(ip, port, timeoutMs = ONLINE_TIMEOUT_MS)
+                        done.incrementAndGet()
+                        if (open != null) onPortFound(open)
+                        open
                     }
                 }.awaitAll().filterNotNull()
             }
         }
+        onProgress(done.get(), LAST_PORT)
+        val foundRest = withContext(Dispatchers.IO.limitedParallelism(512)) {
+            coroutineScope {
+                (1..LAST_PORT).filterNot { it in knownPorts }.map { port ->
+                    async {
+                        val open = probePort(ip, port)
+                        val count = done.incrementAndGet()
+                        if (count % PROGRESS_STEP == 0 || count == LAST_PORT) onProgress(count, LAST_PORT)
+                        if (open != null) onPortFound(open)
+                        open
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        }
+        return (foundKnown + foundRest).sortedBy { it.port }
+    }
+
+    /** Re-checks a small set of ports (e.g. ONVIF ports after turning a camera's ONVIF switch on). */
+    suspend fun scanPorts(ip: String, ports: Collection<Int>): List<OpenPort> =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                ports.distinct().map { port -> async { probePort(ip, port, timeoutMs = ONLINE_TIMEOUT_MS) } }.awaitAll().filterNotNull().sortedBy { it.port }
+            }
+        }
+
+    val ONVIF_CANDIDATE_PORTS = listOf(80, 5000, 8000, 8080, 8899, 2020, 10000)
+    val QUICK_CHECK_PORTS = listOf(6668, 5000, 8554, 554, 80, 8000, 8080, 8899, 2020, 10000)
+
+    private fun probePort(ip: String, port: Int, timeoutMs: Int = CONNECT_TIMEOUT_MS): OpenPort? {
+        val isOpen = try {
+            Socket().use { it.connect(InetSocketAddress(ip, port), timeoutMs) }
+            true
+        } catch (e: ConnectException) {
+            false
+        } catch (e: SocketTimeoutException) {
+            false
+        } catch (e: NoRouteToHostException) {
+            false
+        }
+        return if (isOpen) identify(ip, port) else null
+    }
 
     /** Whether the device still answers on a port that was open at its last scan; null when there is nothing to try. */
     suspend fun isOnline(report: NetworkReport?): Boolean? {

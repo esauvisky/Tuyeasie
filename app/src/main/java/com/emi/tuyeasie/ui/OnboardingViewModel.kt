@@ -36,7 +36,6 @@ import com.emi.tuyeasie.data.NearbyNetwork
 import com.emi.tuyeasie.data.NetworkReport
 import com.emi.tuyeasie.data.ManualDataPoint
 import com.emi.tuyeasie.data.OnvifClient
-import com.emi.tuyeasie.data.DiscoveredOnvif
 import com.emi.tuyeasie.data.OnvifDiscovery
 import com.emi.tuyeasie.data.OnvifException
 import com.emi.tuyeasie.data.OnvifInfo
@@ -61,10 +60,12 @@ import com.emi.tuyeasie.hass.HomeAssistantError
 import com.emi.tuyeasie.hass.HomeAssistantException
 import com.emi.tuyeasie.hass.HomeAssistantProtocol
 import com.emi.tuyeasie.hass.IntegrationStore
+import com.emi.tuyeasie.hass.TuyaLocalProbe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -152,6 +153,7 @@ data class OnboardingUiState(
     val dataPointsError: String? = null,
     val scanStatus: ScanStatus = ScanStatus.IDLE,
     val scanProgress: String? = null,
+    val scanFraction: Float? = null,
     val scanError: String? = null,
     val networkReport: NetworkReport? = null
 ) {
@@ -187,6 +189,7 @@ private fun OnboardingUiState.withoutDeviceState() = copy(
     networkReport = null,
     scanStatus = ScanStatus.IDLE,
     scanProgress = null,
+    scanFraction = null,
     scanError = null
 )
 
@@ -1002,20 +1005,152 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch {
             // A scan ends with the same check against Home Assistant.
-            if (current.networkReport == null) {
+            val savedReport = current.networkReport
+            if (savedReport == null) {
                 rescanNetwork()
                 return@launch
             }
-            launch {
-                val online = PortScanner.isOnline(current.networkReport)
-                update { if (activatedDevice?.deviceId == device.deviceId) copy(online = online) else this }
+            val generation = scanGeneration.incrementAndGet()
+            recheckKnownPorts(device.deviceId, capabilities, savedReport, generation)
+        }
+    }
+
+    /** Quietly re-checks known + common ports and HA state without running a 65k sweep. */
+    fun quickRefreshDevice() {
+        val device = current.activatedDevice ?: return
+        val capabilities = current.capabilities ?: return
+        val savedReport = current.networkReport ?: return
+        if (current.scanStatus == ScanStatus.SCANNING) return
+        val generation = scanGeneration.incrementAndGet()
+        viewModelScope.launch {
+            recheckKnownPorts(device.deviceId, capabilities, savedReport, generation)
+        }
+    }
+
+    private suspend fun recheckKnownPorts(
+        deviceId: String,
+        capabilities: DeviceCapabilities,
+        base: NetworkReport,
+        generation: Long
+    ) {
+        fun isCurrent() = current.activatedDevice?.deviceId == deviceId && scanGeneration.get() == generation
+        val portsToCheck = (base.openPorts.map { it.port } + PortScanner.QUICK_CHECK_PORTS).distinct()
+        var report = base
+        var openPorts = base.ip?.let { PortScanner.scanPorts(it, portsToCheck) } ?: emptyList()
+        if (!isCurrent()) return
+        // If nothing answered at the saved IP (or LAN metadata is missing), ask Tuya UDP discovery for a fresh address.
+        if (openPorts.isEmpty() || report.protocolVersion == null || report.productKey == null) {
+            val found = withContext(Dispatchers.IO) { TuyaLanScanner.findDevice(deviceId, timeoutMillis = 3_000) }
+            if (!isCurrent()) return
+            if (found != null) {
+                val ipChanged = found.ip != report.ip
+                report = report.copy(
+                    ip = found.ip,
+                    addressSource = AddressSource.TUYA_LAN,
+                    protocolVersion = found.protocolVersion ?: report.protocolVersion,
+                    productKey = found.productKey ?: report.productKey,
+                    uuid = found.uuid ?: report.uuid
+                )
+                if (ipChanged || openPorts.isEmpty()) {
+                    openPorts = PortScanner.scanPorts(found.ip, portsToCheck)
+                    if (!isCurrent()) return
+                }
             }
-            if (!current.settings.homeAssistantConfigured) return@launch
-            try {
-                syncIntegrations(device.deviceId)
-            } catch (e: HomeAssistantException) {
-                update { copy(connectionVerified = false, connectionError = homeAssistantMessage(e, settings)) }
+        }
+        val currentIp = report.ip
+        val preferred = withContext(Dispatchers.IO) { preferredCredentials(deviceId) }
+        val candidates = Credentials.candidates(preferred)
+        var onvif: OnvifInfo? = null
+        var onvifError: String? = null
+        var matchedCredentials: Credentials? = null
+        val onvifPorts = openPorts.filter { it.service == PortScanner.SERVICE_ONVIF }
+        if (currentIp != null && onvifPorts.isNotEmpty()) {
+            val existing = report.onvif
+            val existingUri = existing?.let { java.net.URI(it.serviceUrl) }
+            val existingPort = existingUri?.let { if (it.port == -1) 80 else it.port }
+            if (existing != null && existingUri?.host == currentIp && onvifPorts.any { it.port == existingPort }) {
+                onvif = existing
+            } else {
+                for (port in onvifPorts) {
+                    val outcome = withContext(Dispatchers.IO) {
+                        try {
+                            OnvifClient().probe("http://$currentIp:${port.port}/onvif/device_service", candidates) to null
+                        } catch (exception: OnvifException) {
+                            null to exception.message
+                        } catch (exception: IOException) {
+                            null to "${exception.javaClass.simpleName}: ${exception.message}"
+                        } catch (exception: IllegalStateException) {
+                            null to exception.message
+                        }
+                    }
+                    if (!isCurrent()) return
+                    if (outcome.first != null) {
+                        onvif = outcome.first
+                        onvifError = null
+                        matchedCredentials = outcome.first?.credentials
+                        break
+                    } else if (outcome.second != null) {
+                        onvifError = sanitizeError(outcome.second!!, current.settings, null, preferred?.password)
+                    }
+                }
             }
+        }
+        val rtspPorts = openPorts.filter { it.service == PortScanner.SERVICE_RTSP }.map { it.port }
+        val portScanStreams = when {
+            currentIp == null || onvif?.streams?.isNotEmpty() == true || rtspPorts.isEmpty() -> emptyList()
+            report.portScanStreams.isNotEmpty() && report.portScanStreams.all { stream ->
+                val uri = java.net.URI(stream.url)
+                uri.host == currentIp && (if (uri.port == -1) 554 else uri.port) in rtspPorts
+            } -> report.portScanStreams
+            else -> {
+                val (streams, creds) = withContext(Dispatchers.IO) {
+                    PortScanner.guessRtspStreams(currentIp, rtspPorts, candidates)
+                }
+                if (!isCurrent()) return
+                if (matchedCredentials == null && creds != null) matchedCredentials = creds
+                streams
+            }
+        }
+        val updated = report.copy(
+            openPorts = openPorts,
+            onvif = onvif,
+            onvifError = onvifError,
+            portScanStreams = portScanStreams
+        )
+        withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, updated) }
+        val online = openPorts.isNotEmpty()
+        val adopted = if (current.onvifRecord == null && matchedCredentials != null && currentIp != null) {
+            val addr = DeviceAddress(currentIp, updated.addressSource ?: AddressSource.TUYA_LAN, updated.protocolVersion, updated.productKey, updated.uuid)
+            withContext(Dispatchers.IO) { adoptScannedStreams(deviceId, addr, updated, matchedCredentials) }
+        } else null
+        update {
+            if (!isCurrent()) this else copy(
+                networkReport = updated,
+                online = online,
+                onvifRecord = adopted ?: onvifRecord,
+                onvifStatus = if (adopted != null && onvifStatus != OnvifStatus.CONFIGURING) OnvifStatus.COMPLETE else onvifStatus
+            )
+        }
+        if (!current.settings.homeAssistantConfigured) return
+        val handlers = try {
+            withContext(Dispatchers.IO) { homeAssistantClient.availableFlowHandlers() }.also { syncIntegrations(deviceId) }
+        } catch (e: HomeAssistantException) {
+            update { if (!isCurrent()) this else copy(connectionVerified = false, connectionError = homeAssistantMessage(e, settings)) }
+            return
+        }
+        if (!isCurrent()) return
+        withContext(Dispatchers.IO) {
+            val saved = store.loadIntegrationOptions(deviceId)
+            store.saveIntegrationOptions(deviceId, buildIntegrationCatalog(capabilities, updated, handlers, saved))
+        }
+        val liveOptions = buildIntegrationCatalog(capabilities, updated, handlers, current.integrationOptions)
+        val tuyaOpen = openPorts.any { it.port == TUYA_LOCAL_PORT }
+        update {
+            if (!isCurrent()) this else copy(
+                integrationOptions = liveOptions,
+                homeAssistantHandlers = handlers,
+                tuyaRecommendation = if (tuyaOpen) tuyaRecommendation else null
+            )
         }
     }
 
@@ -1180,11 +1315,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
             var switchError: String? = null
+            var switchedOnvifOn = false
             val onvifSwitch = capabilities.onvifSwitch
             if (onvifSwitch != null && !capabilities.tuyaOnvif) {
                 update { copy(activationProgress = "Turning ONVIF on before scanning…") }
                 try {
                     withContext(Dispatchers.IO) { publishDataPoint(device, onvifSwitch.id, true) }
+                    switchedOnvifOn = true
                 } catch (e: TuyaSdkException) {
                     switchError = e.message
                 }
@@ -1213,7 +1350,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 val options = withContext(Dispatchers.IO) { store.loadIntegrationOptions(device.deviceId) }
                 update { copy(integrationOptions = options, scanError = "ONVIF could not be turned on, so ports were not scanned: $switchError") }
             } else {
-                launchNetworkScan(device.deviceId, capabilities, address, showChooserWhenComplete = true)
+                launchNetworkScan(device.deviceId, capabilities, address, showChooserWhenComplete = true, waitForOnvif = switchedOnvifOn)
             }
         }
     }
@@ -1246,145 +1383,257 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
 
-    // Blocking.
-    private fun probeServices(
-        address: DeviceAddress,
-        ports: List<OpenPort>,
-        preferred: Credentials?,
-        discovered: List<DiscoveredOnvif>
-    ): Pair<NetworkReport, Credentials?> {
-        val candidates = Credentials.candidates(preferred)
-        val serviceUrls = (
-            discovered.filter { it.ip == address.ip }.flatMap { it.serviceUrls } +
-                ports.filter { it.service == PortScanner.SERVICE_ONVIF }
-                    .map { "http://${address.ip}:${it.port}/onvif/device_service" }
-            ).distinct()
-        var onvif: OnvifInfo? = null
-        var onvifError: String? = null
-        if (serviceUrls.isNotEmpty()) {
-            try {
-                onvif = OnvifClient().probe(serviceUrls.first(), candidates)
-            } catch (exception: OnvifException) {
-                onvifError = exception.message
-            } catch (exception: IOException) {
-                onvifError = "${exception.javaClass.simpleName}: ${exception.message}"
-            } catch (exception: IllegalStateException) {
-                onvifError = exception.message
-            }
-        }
-        val rtspPorts = ports.filter { it.service == PortScanner.SERVICE_RTSP }.map { it.port }
-        val (guessed, guessedCredentials) = if (onvif == null || onvif.streams.isEmpty()) {
-            PortScanner.guessRtspStreams(address.ip, rtspPorts, candidates)
-        } else emptyList<DetectedStream>() to null
-        val matched = onvif?.credentials ?: guessedCredentials
-        val report = NetworkReport(
-            ip = address.ip,
-            addressSource = address.source,
-            protocolVersion = address.protocolVersion,
-            productKey = address.productKey,
-            uuid = address.uuid,
-            scannedAt = System.currentTimeMillis(),
-            openPorts = ports,
-            onvif = onvif,
-            onvifError = onvifError?.let { sanitizeError(it, current.settings, null, preferred?.password) },
-            portScanStreams = guessed
-        )
-        return report to matched
-    }
-
     private fun launchNetworkScan(
         deviceId: String,
         capabilities: DeviceCapabilities,
         address: DeviceAddress,
-        showChooserWhenComplete: Boolean = false
+        showChooserWhenComplete: Boolean = false,
+        waitForOnvif: Boolean = false
     ) {
         val generation = scanGeneration.incrementAndGet()
+        fun isCurrent() = current.activatedDevice?.deviceId == deviceId && scanGeneration.get() == generation
         fun updateIfCurrent(transform: OnboardingUiState.() -> OnboardingUiState) =
             update { if (activatedDevice?.deviceId == deviceId && scanGeneration.get() == generation) transform() else this }
-        updateIfCurrent { copy(scanStatus = ScanStatus.SCANNING, scanProgress = "Scanning ports on ${address.ip}…", scanError = null) }
+        updateIfCurrent { copy(scanStatus = ScanStatus.SCANNING, scanProgress = "Scanning ports…", scanFraction = 0f, scanError = null) }
         viewModelScope.launch {
-            // ONVIF discovery listens for a fixed three seconds, so it runs alongside the port scan.
-            val discovery = async(Dispatchers.IO) { OnvifDiscovery.discover(getApplication()) }
-            val ports = PortScanner.scan(address.ip) { done, total ->
-                viewModelScope.launch { updateIfCurrent { copy(scanProgress = "Scanning ports: $done of $total") } }
-            }
-            if (scanGeneration.get() != generation) return@launch
-            updateIfCurrent { copy(scanProgress = "Checking services on ${address.ip}…") }
             val preferred = withContext(Dispatchers.IO) { preferredCredentials(deviceId) }
-            val (rawReport, matchedCredentials) = withContext(Dispatchers.IO) { probeServices(address, ports, preferred, discovery.await()) }
-            if (scanGeneration.get() != generation) return@launch
-            val report = withContext(Dispatchers.IO) {
-                val previousProfiles = store.loadNetworkReport(deviceId)?.tuyaLocalProfiles.orEmpty()
-                rawReport.copy(tuyaLocalProfiles = previousProfiles).also { store.saveNetworkReport(deviceId, it) }
+            val candidates = Credentials.candidates(preferred)
+            val previousProfiles = withContext(Dispatchers.IO) { store.loadNetworkReport(deviceId)?.tuyaLocalProfiles.orEmpty() }
+            if (!isCurrent()) return@launch
+
+            // Every mutation of these variables happens on the Main dispatcher inside viewModelScope.
+            var liveReport = NetworkReport(
+                ip = address.ip,
+                addressSource = address.source,
+                protocolVersion = address.protocolVersion,
+                productKey = address.productKey,
+                uuid = address.uuid,
+                scannedAt = System.currentTimeMillis(),
+                openPorts = emptyList(),
+                onvif = null,
+                onvifError = null,
+                portScanStreams = emptyList(),
+                tuyaLocalProfiles = previousProfiles
+            )
+            var handlers: Set<String>? = null
+            var probeResult: TuyaLocalProbe? = null
+            var matchedCredentials: Credentials? = null
+            val probedOnvifUrls = mutableSetOf<String>()
+            val probedRtspPorts = mutableSetOf<Int>()
+            var tuyaProbeJob: Job? = null
+            val serviceJobs = mutableListOf<Job>()
+
+            fun publishLive() {
+                if (!isCurrent()) return
+                val currentHandlers = handlers
+                val liveOptions = if (currentHandlers == null) current.integrationOptions
+                else buildIntegrationCatalog(capabilities, liveReport, currentHandlers, current.integrationOptions)
+                val recommendation = if (currentHandlers == null) null else recommendTuyaIntegration(capabilities, probeResult)
+                updateIfCurrent {
+                    copy(
+                        networkReport = liveReport,
+                        online = if (liveReport.openPorts.isEmpty()) online else true,
+                        integrationOptions = liveOptions,
+                        tuyaRecommendation = recommendation,
+                        homeAssistantHandlers = currentHandlers
+                    )
+                }
             }
-            // Without Home Assistant the flow handlers are unknown, so the saved catalog stays as it was.
-            val handlers = if (!current.settings.homeAssistantConfigured) null else try {
-                withContext(Dispatchers.IO) { homeAssistantClient.availableFlowHandlers() }.also { syncIntegrations(deviceId) }
-            } catch (e: HomeAssistantException) {
-                updateIfCurrent { copy(connectionVerified = false, connectionError = homeAssistantMessage(e, settings)) }
-                null
-            }
-            val options = withContext(Dispatchers.IO) {
-                val previous = store.loadIntegrationOptions(deviceId)
-                if (handlers == null) previous
-                else buildIntegrationCatalog(capabilities, report, handlers, previous).also { store.saveIntegrationOptions(deviceId, it) }
-            }
-            if (scanGeneration.get() != generation) return@launch
-            // Tuya Local takes minutes to give up on a device it cannot reach, so it is only asked about a device
-            // whose Tuya port answered the scan.
-            val tuyaPortOpen = report.openPorts.any { it.port == TUYA_LOCAL_PORT }
-            val canProbe = handlers != null && IntegrationKeys.TUYA_LOCAL in handlers && capabilities.supportsTuyaLocal && report.ip != null && tuyaPortOpen
-            var protocolVersion = report.protocolVersion
-            var productKey = report.productKey
-            var uuid = report.uuid
-            var tuyaLocalProfiles = report.tuyaLocalProfiles
-            val probe = if (!canProbe) null else try {
-                val device = checkNotNull(current.activatedDevice) { "Scan finished without an open device" }
-                val progress = { text: String -> viewModelScope.launch { updateIfCurrent { copy(scanProgress = text) } }; Unit }
-                tuyaLocalFlowLock.withLock {
-                    if (protocolVersion == null) {
-                        discoverLanInfo(deviceId, progress)?.let { found ->
-                            protocolVersion = found.protocolVersion
-                            productKey = found.productKey ?: productKey
-                            uuid = found.uuid ?: uuid
+
+            fun probeOnvifUrl(url: String) {
+                if (liveReport.onvif != null || !probedOnvifUrls.add(url)) return
+                serviceJobs += launch {
+                    val outcome = withContext(Dispatchers.IO) {
+                        try {
+                            OnvifClient().probe(url, candidates) to null
+                        } catch (exception: OnvifException) {
+                            null to exception.message
+                        } catch (exception: IOException) {
+                            null to "${exception.javaClass.simpleName}: ${exception.message}"
+                        } catch (exception: IllegalStateException) {
+                            null to exception.message
                         }
                     }
-                    updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
-                    val announced = protocolVersion
-                    val result = withContext(Dispatchers.IO) {
-                        homeAssistantClient.probeTuyaLocal(device, checkNotNull(report.ip), announced, progress)
+                    if (!isCurrent()) return@launch
+                    val (info, error) = outcome
+                    if (info != null && liveReport.onvif == null) {
+                        liveReport = liveReport.copy(onvif = info, onvifError = null)
+                        if (matchedCredentials == null && info.credentials != null) matchedCredentials = info.credentials
+                        publishLive()
+                    } else if (error != null && liveReport.onvif == null) {
+                        liveReport = liveReport.copy(onvifError = sanitizeError(error, current.settings, null, preferred?.password))
                     }
-                    // For a device that announced nothing, the version Tuya Local connected with is the one to keep.
-                    if (announced == null) protocolVersion = result.protocolVersion
-                    if (result.profiles.isNotEmpty()) tuyaLocalProfiles = result.profiles
-                    result.probe
                 }
-            } catch (e: HomeAssistantException) {
-                updateIfCurrent { copy(scanError = "Could not ask Tuya Local about a profile: ${homeAssistantMessage(e, settings)}") }
-                null
             }
-            if (scanGeneration.get() != generation) return@launch
-            val versioned = report.copy(protocolVersion = protocolVersion, productKey = productKey, uuid = uuid, tuyaLocalProfiles = tuyaLocalProfiles)
-            if (versioned != report) withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, versioned) }
-            val recommendation = if (handlers == null) null else recommendTuyaIntegration(capabilities, probe)
+
+            fun probeRtspPort(port: Int) {
+                if (!probedRtspPorts.add(port)) return
+                serviceJobs += launch {
+                    val (streams, creds) = withContext(Dispatchers.IO) {
+                        PortScanner.guessRtspStreams(address.ip, listOf(port), candidates)
+                    }
+                    if (!isCurrent() || streams.isEmpty()) return@launch
+                    val existing = liveReport.portScanStreams.map { it.url }.toSet()
+                    val added = streams.filter { it.url !in existing }
+                    if (added.isNotEmpty()) {
+                        liveReport = liveReport.copy(portScanStreams = liveReport.portScanStreams + added)
+                        if (matchedCredentials == null && creds != null) matchedCredentials = creds
+                        publishLive()
+                    }
+                }
+            }
+
+            fun maybeStartTuyaProbe() {
+                if (tuyaProbeJob != null) return
+                val currentHandlers = handlers ?: return
+                if (IntegrationKeys.TUYA_LOCAL !in currentHandlers || !capabilities.supportsTuyaLocal) return
+                if (liveReport.openPorts.none { it.port == TUYA_LOCAL_PORT }) return
+                tuyaProbeJob = launch {
+                    val device = current.activatedDevice ?: return@launch
+                    var protocolVersion = liveReport.protocolVersion
+                    var productKey = liveReport.productKey
+                    var uuid = liveReport.uuid
+                    try {
+                        tuyaLocalFlowLock.withLock {
+                            if (!isCurrent()) return@withLock
+                            val alreadyAdded = current.integrationOptions.any {
+                                it.key == IntegrationKeys.TUYA_LOCAL && it.status == IntegrationStatus.ADDED
+                            }
+                            if (alreadyAdded) return@withLock
+                            if (protocolVersion == null) {
+                                discoverLanInfo(deviceId) {}?.let { found ->
+                                    protocolVersion = found.protocolVersion
+                                    productKey = found.productKey ?: productKey
+                                    uuid = found.uuid ?: uuid
+                                }
+                            }
+                            val announced = protocolVersion
+                            val result = withContext(Dispatchers.IO) {
+                                homeAssistantClient.probeTuyaLocal(device, address.ip, announced) {}
+                            }
+                            if (!isCurrent()) return@withLock
+                            if (announced == null) protocolVersion = result.protocolVersion
+                            liveReport = liveReport.copy(
+                                protocolVersion = protocolVersion,
+                                productKey = productKey,
+                                uuid = uuid,
+                                tuyaLocalProfiles = result.profiles.ifEmpty { liveReport.tuyaLocalProfiles }
+                            )
+                            probeResult = result.probe
+                            publishLive()
+                        }
+                    } catch (e: HomeAssistantException) {
+                        updateIfCurrent { copy(scanError = "Could not ask Tuya Local about a profile: ${homeAssistantMessage(e, settings)}") }
+                    }
+                }
+            }
+
+            fun onOpenPort(port: OpenPort) {
+                if (!isCurrent()) return
+                val updatedPorts = (liveReport.openPorts.filterNot { it.port == port.port } + port).sortedBy { it.port }
+                liveReport = liveReport.copy(openPorts = updatedPorts)
+                publishLive()
+                if (port.service == PortScanner.SERVICE_ONVIF) probeOnvifUrl("http://${address.ip}:${port.port}/onvif/device_service")
+                if (port.service == PortScanner.SERVICE_RTSP) probeRtspPort(port.port)
+                if (port.port == TUYA_LOCAL_PORT) maybeStartTuyaProbe()
+            }
+
+            publishLive()
+
+            val handlersJob = launch {
+                if (!current.settings.homeAssistantConfigured) return@launch
+                val loaded = try {
+                    withContext(Dispatchers.IO) { homeAssistantClient.availableFlowHandlers() }.also { syncIntegrations(deviceId) }
+                } catch (e: HomeAssistantException) {
+                    updateIfCurrent { copy(connectionVerified = false, connectionError = homeAssistantMessage(e, settings)) }
+                    null
+                }
+                if (!isCurrent() || loaded == null) return@launch
+                handlers = loaded
+                val savedOptions = withContext(Dispatchers.IO) { store.loadIntegrationOptions(deviceId) }
+                val catalog = buildIntegrationCatalog(capabilities, liveReport, loaded, savedOptions)
+                updateIfCurrent { copy(integrationOptions = catalog, homeAssistantHandlers = loaded) }
+                publishLive()
+                maybeStartTuyaProbe()
+            }
+
+            // ONVIF discovery listens for three seconds alongside the port sweep. When ONVIF was just turned on via
+            // its Tuya switch, the camera can take several seconds to spin up the ONVIF daemon, so re-check while
+            // the sweep is still running.
+            val discoveryJob = launch {
+                suspend fun discoverOnvifOnce() {
+                    val discovered = withContext(Dispatchers.IO) { OnvifDiscovery.discover(getApplication()) }
+                    if (!isCurrent()) return
+                    discovered.filter { it.ip == address.ip }.flatMap { it.serviceUrls }.forEach(::probeOnvifUrl)
+                }
+                discoverOnvifOnce()
+                if (waitForOnvif) {
+                    for (delayMs in listOf(4_000L, 5_000L)) {
+                        if (liveReport.onvif != null || !isCurrent()) break
+                        delay(delayMs)
+                        if (liveReport.onvif != null || !isCurrent()) break
+                        PortScanner.scanPorts(address.ip, PortScanner.ONVIF_CANDIDATE_PORTS).forEach(::onOpenPort)
+                        discoverOnvifOnce()
+                    }
+                }
+            }
+
+            PortScanner.scan(
+                address.ip,
+                onProgress = { done, total ->
+                    viewModelScope.launch {
+                        updateIfCurrent {
+                            copy(
+                                scanProgress = "Scanning ports (${"%,d".format(done)} / ${"%,d".format(total)})",
+                                scanFraction = done.toFloat() / total
+                            )
+                        }
+                    }
+                },
+                onPortFound = { port -> viewModelScope.launch { onOpenPort(port) } }
+            )
+            if (!isCurrent()) return@launch
+            updateIfCurrent { copy(scanProgress = "Finishing service checks…", scanFraction = null) }
+            handlersJob.join()
+            discoveryJob.join()
+            // Wait for any service probes spawned by discovery or late ports.
+            while (serviceJobs.any { it.isActive }) serviceJobs.toList().joinAll()
+            tuyaProbeJob?.join()
+            if (!isCurrent()) return@launch
+
+            val finalReport = liveReport.copy(
+                scannedAt = System.currentTimeMillis(),
+                portScanStreams = if (liveReport.onvif?.streams?.isNotEmpty() == true) emptyList() else liveReport.portScanStreams
+            )
+            val finalHandlers = handlers
+            val finalOptions = withContext(Dispatchers.IO) {
+                store.saveNetworkReport(deviceId, finalReport)
+                val previous = store.loadIntegrationOptions(deviceId)
+                if (finalHandlers == null) previous
+                else buildIntegrationCatalog(capabilities, finalReport, finalHandlers, previous).also { store.saveIntegrationOptions(deviceId, it) }
+            }
+            val liveFinalOptions = if (finalHandlers == null) finalOptions
+            else buildIntegrationCatalog(capabilities, finalReport, finalHandlers, current.integrationOptions)
+            val recommendation = if (finalHandlers == null) null else recommendTuyaIntegration(capabilities, probeResult)
             val adopted = if (current.onvifRecord == null && matchedCredentials != null) {
-                withContext(Dispatchers.IO) { adoptScannedStreams(deviceId, address, report, matchedCredentials) }
+                withContext(Dispatchers.IO) { adoptScannedStreams(deviceId, address, finalReport, matchedCredentials!!) }
             } else null
             updateIfCurrent {
                 copy(
-                    networkReport = versioned,
-                    online = if (report.openPorts.isEmpty()) null else true,
-                    integrationOptions = options,
+                    networkReport = finalReport,
+                    online = if (finalReport.openPorts.isEmpty()) null else true,
+                    integrationOptions = liveFinalOptions,
                     tuyaRecommendation = recommendation,
-                    homeAssistantHandlers = handlers,
+                    homeAssistantHandlers = finalHandlers,
                     // A chooser already open keeps what the user ticked.
-                    chooserSelection = if (integrationChooserVisible) chooserSelection else options.filter { it.status == IntegrationStatus.AVAILABLE && it.key == recommendation?.key }.map { it.key }.toSet(),
+                    chooserSelection = if (integrationChooserVisible) chooserSelection else liveFinalOptions.filter { it.status == IntegrationStatus.AVAILABLE && it.key == recommendation?.key }.map { it.key }.toSet(),
                     scanStatus = ScanStatus.IDLE,
                     scanProgress = null,
+                    scanFraction = null,
                     onvifRecord = adopted ?: onvifRecord,
                     onvifStatus = if (adopted != null && onvifStatus != OnvifStatus.CONFIGURING) OnvifStatus.COMPLETE else onvifStatus,
                     integrationChooserVisible = integrationChooserVisible ||
-                        (showChooserWhenComplete && handlers != null && options.any { it.status == IntegrationStatus.AVAILABLE })
+                        (showChooserWhenComplete && finalHandlers != null && liveFinalOptions.any { it.status == IntegrationStatus.AVAILABLE })
                 )
             }
         }
@@ -1450,15 +1699,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 productKey = address.productKey ?: previous.productKey,
                 uuid = address.uuid ?: previous.uuid
             )
-            withContext(Dispatchers.IO) { store.saveNetworkReport(device.deviceId, report) }
-            val online = PortScanner.isOnline(report)
-            updateIfCurrent { copy(networkReport = report, online = online, scanStatus = ScanStatus.IDLE, scanProgress = null) }
-            if (!current.settings.homeAssistantConfigured) return@launch
-            try {
-                syncIntegrations(device.deviceId)
-            } catch (e: HomeAssistantException) {
-                updateIfCurrent { copy(connectionVerified = false, connectionError = homeAssistantMessage(e, settings)) }
-            }
+            updateIfCurrent { copy(scanProgress = "Checking ports on ${address.ip}…", scanFraction = null) }
+            recheckKnownPorts(device.deviceId, capabilities, report, generation)
+            updateIfCurrent { copy(scanStatus = ScanStatus.IDLE, scanProgress = null, scanFraction = null) }
         }
     }
 
@@ -1782,8 +2025,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             productKey = found.productKey ?: productKey,
             uuid = found.uuid ?: uuid
         )
+        val fallback = current.networkReport
         withContext(Dispatchers.IO) {
-            val saved = checkNotNull(store.loadNetworkReport(deviceId)) { "No saved scan for $deviceId" }
+            val saved = store.loadNetworkReport(deviceId) ?: checkNotNull(fallback) { "No scan for $deviceId" }
             store.saveNetworkReport(deviceId, saved.merge())
         }
         update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.merge()) else this }
