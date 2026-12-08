@@ -13,6 +13,7 @@ import com.emi.tuyeasie.data.TuyaAccountKind
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.TuyaManagedDevice
 import com.emi.tuyeasie.data.TuyaSdkException
+import com.emi.tuyeasie.data.tuyaSdkLock
 import com.emi.tuyeasie.hass.HomeAssistantClient
 import com.emi.tuyeasie.hass.HomeAssistantException
 import java.io.IOException
@@ -26,7 +27,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
@@ -112,17 +112,31 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = TuyaAccountRepository(application, store)
     private val settingsBackup = SettingsBackup(store)
     private val homeAssistantClient = HomeAssistantClient(store)
-    // The Tuya SDK holds a single signed-in user, so sign-in + operation pairs must not interleave.
-    private val sdkLock = Mutex()
+    private val sdkLock = tuyaSdkLock
     private var refreshJob: Job? = null
     private val _uiState = MutableStateFlow(MyDevicesUiState())
     val uiState: StateFlow<MyDevicesUiState> = _uiState.asStateFlow()
 
     init {
-        refresh()
+        // Load cached accounts/devices without touching ThingHomeSdk so Pair tab keeps its session on startup.
+        val saved = repository.savedAccounts()
+        _uiState.update { state ->
+            state.copy(
+                accounts = saved.map { account ->
+                    AccountDevicesState(
+                        account,
+                        store.loadDataCenter(account.account.uid),
+                        loading = false,
+                        devices = store.loadCachedDevices(account.account.uid)
+                    )
+                }
+            )
+        }
     }
 
     fun refresh() {
+        // Don't interrupt an already-running refresh (for example switching to Devices right after app launch).
+        if (refreshJob?.isActive == true) return
         val saved = repository.savedAccounts()
         val existingByAccount = _uiState.value.accounts.associateBy { it.saved }
         _uiState.update { state ->

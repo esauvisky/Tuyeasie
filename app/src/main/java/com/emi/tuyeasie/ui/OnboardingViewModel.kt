@@ -52,6 +52,8 @@ import com.emi.tuyeasie.data.TuyaHotspot
 import com.emi.tuyeasie.data.TuyaLanScanner
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.deviceCapabilities
+import com.emi.tuyeasie.data.lastSignedInTuyaUid
+import com.emi.tuyeasie.data.tuyaSdkLock
 import com.emi.tuyeasie.data.TuyaSdkException
 import com.emi.tuyeasie.hass.HomeAssistantClient
 import com.emi.tuyeasie.hass.HomeAssistantError
@@ -59,6 +61,7 @@ import com.emi.tuyeasie.hass.HomeAssistantException
 import com.emi.tuyeasie.hass.HomeAssistantProtocol
 import com.emi.tuyeasie.hass.IntegrationStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -150,6 +153,11 @@ data class OnboardingUiState(
     val scanError: String? = null,
     val networkReport: NetworkReport? = null
 ) {
+    val pairingActive: Boolean
+        get() = stage == PairStage.PAIRING || hotspotStatus == HotspotStatus.CONNECTING ||
+            activationStatus == ActivationStatus.ACTIVATING || activationStatus == ActivationStatus.IMPORTING ||
+            preparingCameraAccount || namingDevice != null
+
     val busy: Boolean
         get() = activationStatus == ActivationStatus.ACTIVATING || testingConnection || preparingCameraAccount ||
             onvifStatus == OnvifStatus.CONFIGURING || integrationOptions.any { it.status == IntegrationStatus.ADDING }
@@ -188,7 +196,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private val onvifRepository = CameraOnvifRepository(application)
     private val accountRepository by lazy { TuyaAccountRepository(application, store) }
     private val addressResolver = DeviceAddressResolver(application)
-    private val sdkLock = kotlinx.coroutines.sync.Mutex()
+    private val sdkLock = tuyaSdkLock
+    private var prepareJob: Job? = null
     private var pairingAccount: TuyaAccount? = null
     // Pairing re-prepares with the generated account as soon as a device is imported, while that device stays open.
     private var deviceAccount: TuyaAccount? = null
@@ -602,7 +611,22 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         withConfirmedRegions {
             val account = store.loadOrCreateTuyaAccount()
             pairingAccount = account
-            activationRepository.prepare(account, AccountAuth.LOGIN_OR_REGISTER)
+            runPrepare(account, AccountAuth.LOGIN_OR_REGISTER)
+        }
+    }
+
+    /** Restores the pairing account's SDK session when returning to Pair after another tab signed into a different account. */
+    fun ensurePairingSession() {
+        val account = pairingAccount ?: return
+        if (current.stage != PairStage.NEARBY || current.pairingActive || !current.activationReady) return
+        if (lastSignedInTuyaUid == account.uid) return
+        prepareActivation()
+    }
+
+    private fun runPrepare(account: TuyaAccount, auth: AccountAuth) {
+        prepareJob?.cancel()
+        prepareJob = viewModelScope.launch {
+            sdkLock.withLock { activationRepository.prepareSuspended(account, auth) }
         }
     }
 
@@ -775,7 +799,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         pairingAccount = account
-        activationRepository.prepare(account, auth)
+        runPrepare(account, auth)
     }
 
     private fun markSessionReady() {
@@ -814,7 +838,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         withConfirmedRegions {
             val account = store.loadOrCreateTuyaAccount()
             pairingAccount = account
-            activationRepository.prepare(account, AccountAuth.LOGIN_OR_REGISTER)
+            runPrepare(account, AccountAuth.LOGIN_OR_REGISTER)
         }
     }
 

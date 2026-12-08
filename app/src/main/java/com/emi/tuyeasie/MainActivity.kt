@@ -94,7 +94,10 @@ class MainActivity : ComponentActivity() {
                     snackbar.showSnackbar(notice)
                     viewModel.consumeNotice()
                 }
-                BackHandler(enabled = tab != Tab.PAIR) { tab = Tab.PAIR }
+                BackHandler(enabled = tab != Tab.PAIR && !state.pairingActive) {
+                    viewModel.ensurePairingSession()
+                    tab = Tab.PAIR
+                }
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbar) },
@@ -125,8 +128,10 @@ class MainActivity : ComponentActivity() {
                             Tab.entries.forEach { entry ->
                                 NavigationBarItem(
                                     selected = tab == entry,
+                                    enabled = !state.pairingActive || entry == tab,
                                     onClick = {
                                         if (entry == Tab.DEVICES && tab != Tab.DEVICES) myDevicesViewModel.refresh()
+                                        if (entry == Tab.PAIR && tab != Tab.PAIR) viewModel.ensurePairingSession()
                                         tab = entry
                                     },
                                     icon = { Icon(entry.icon, contentDescription = null) },

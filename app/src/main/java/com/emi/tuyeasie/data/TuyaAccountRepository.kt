@@ -11,9 +11,11 @@ import com.thingclips.smart.home.sdk.callback.IThingHomeResultCallback
 import com.thingclips.smart.sdk.api.IResultCallback
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class TuyaAccountKind(val label: String) {
     TEMPORARY("Temporary account"),
@@ -57,6 +59,9 @@ fun deviceCapabilities(bean: com.thingclips.smart.sdk.bean.DeviceBean): DeviceCa
     )
 }
 
+// ThingHomeSdk holds one process-wide signed-in session; every sign-in, logout, home query and prepare serializes on this.
+val tuyaSdkLock = Mutex()
+@Volatile var lastSignedInTuyaUid: String? = null
 private val regionLock = Mutex()
 
 class TuyaAccountRepository(context: Context, private val store: SecureSettingsStore) {
@@ -182,44 +187,55 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         recordDataCenter(account)
     }
 
-    private suspend fun logOutIfSignedIn() {
+    private suspend fun logOutIfSignedIn() = withContext(NonCancellable) {
         val user = ThingHomeSdk.getUserInstance()
-        if (!user.isLogin) return
+        if (!user.isLogin) return@withContext
         suspendCancellableCoroutine { cont ->
             user.logout(object : ILogoutCallback {
-                override fun onSuccess() = cont.resume(Unit)
+                override fun onSuccess() {
+                    lastSignedInTuyaUid = null
+                    cont.resume(Unit)
+                }
                 override fun onError(code: String, error: String) =
                     cont.resumeWithException(TuyaSdkException("Tuya sign-out from the previous region", code, error))
             })
         }
     }
 
-    private suspend fun login(countryCode: String, uid: String, password: String, register: Boolean): User {
-        return suspendCancellableCoroutine { cont ->
-            val callback = object : ILoginCallback {
-                override fun onSuccess(user: User) = cont.resume(user)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Tuya account sign-in", code, error))
+    private suspend fun login(countryCode: String, uid: String, password: String, register: Boolean): User =
+        withContext(NonCancellable) {
+            suspendCancellableCoroutine { cont ->
+                val callback = object : ILoginCallback {
+                    override fun onSuccess(user: User) {
+                        lastSignedInTuyaUid = uid
+                        cont.resume(user)
+                    }
+                    override fun onError(code: String, error: String) =
+                        cont.resumeWithException(TuyaSdkException("Tuya account sign-in", code, error))
+                }
+                val user = ThingHomeSdk.getUserInstance()
+                if (register) user.loginOrRegisterWithUid(countryCode, uid, password, callback)
+                else user.loginWithUid(countryCode, uid, password, callback)
             }
-            val user = ThingHomeSdk.getUserInstance()
-            if (register) user.loginOrRegisterWithUid(countryCode, uid, password, callback)
-            else user.loginWithUid(countryCode, uid, password, callback)
+        }
+
+    private suspend fun homes(): List<HomeBean> = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getHomeManagerInstance().queryHomeList(object : IThingGetHomeListCallback {
+                override fun onSuccess(homes: List<HomeBean>) = cont.resume(homes)
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Home query", code, error))
+            })
         }
     }
 
-    private suspend fun homes(): List<HomeBean> = suspendCancellableCoroutine { cont ->
-        ThingHomeSdk.getHomeManagerInstance().queryHomeList(object : IThingGetHomeListCallback {
-            override fun onSuccess(homes: List<HomeBean>) = cont.resume(homes)
-            override fun onError(code: String, error: String) =
-                cont.resumeWithException(TuyaSdkException("Home query", code, error))
-        })
-    }
-
-    private suspend fun homeDetail(homeId: Long): HomeBean = suspendCancellableCoroutine { cont ->
-        ThingHomeSdk.newHomeInstance(homeId).getHomeDetail(object : IThingHomeResultCallback {
-            override fun onSuccess(home: HomeBean) = cont.resume(home)
-            override fun onError(code: String, error: String) =
-                cont.resumeWithException(TuyaSdkException("Home detail", code, error))
-        })
+    private suspend fun homeDetail(homeId: Long): HomeBean = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.newHomeInstance(homeId).getHomeDetail(object : IThingHomeResultCallback {
+                override fun onSuccess(home: HomeBean) = cont.resume(home)
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Home detail", code, error))
+            })
+        }
     }
 }

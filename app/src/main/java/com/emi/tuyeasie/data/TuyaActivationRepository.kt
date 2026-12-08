@@ -21,6 +21,11 @@ import com.thingclips.smart.sdk.api.IThingSmartActivatorListener
 import com.thingclips.smart.sdk.bean.DeviceBean
 import com.thingclips.smart.sdk.bean.MultiModeActivatorBean
 import com.thingclips.smart.sdk.enums.ActivatorModelEnum
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 enum class AccountAuth { LOGIN, REGISTER, LOGIN_OR_REGISTER }
 
@@ -41,9 +46,25 @@ class TuyaActivationRepository(context: Context) {
     private var activator: IThingActivator? = null
     private var bleActivator: IMultiModeActivator? = null
     private var bleActivatorUuid: String? = null
+    private var prepareContinuation: CancellableContinuation<Unit>? = null
     private var closed = false
 
     var listener: Listener? = null
+
+    /** Runs `prepare` to completion so `tuyaSdkLock` is never released while Tuya SDK login/token requests are in flight. */
+    suspend fun prepareSuspended(account: TuyaAccount, auth: AccountAuth) = withContext(NonCancellable) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            finishPrepare()
+            prepareContinuation = cont
+            prepare(account, auth)
+        }
+    }
+
+    private fun finishPrepare() {
+        val cont = prepareContinuation ?: return
+        prepareContinuation = null
+        if (cont.isActive) cont.resume(Unit)
+    }
 
     fun prepare(account: TuyaAccount, auth: AccountAuth) {
         stopActivator()
@@ -53,6 +74,7 @@ class TuyaActivationRepository(context: Context) {
         progress(generation, "Signing in to the Tuya account…")
         val loginCallback = object : ILoginCallback {
             override fun onSuccess(user: User) = onCurrent(generation) {
+                lastSignedInTuyaUid = account.uid
                 queryHomes(generation)
             }
 
@@ -65,7 +87,10 @@ class TuyaActivationRepository(context: Context) {
         // region must end before signing in; same-region switches log in over it as before.
         if (user.isLogin && checkNotNull(user.user) { "Signed-in Tuya session has no user" }.phoneCode != account.countryCode) {
             user.logout(object : ILogoutCallback {
-                override fun onSuccess() = onCurrent(generation) { signIn(generation, account, auth, loginCallback) }
+                override fun onSuccess() = onCurrent(generation) {
+                    lastSignedInTuyaUid = null
+                    signIn(generation, account, auth, loginCallback)
+                }
 
                 override fun onError(code: String, error: String) = onCurrent(generation) {
                     failure("Tuya sign-out from the previous region", code, error)
@@ -89,6 +114,7 @@ class TuyaActivationRepository(context: Context) {
                 account.password,
                 object : IRegisterCallback {
                     override fun onSuccess(user: User) = onCurrent(generation) {
+                        lastSignedInTuyaUid = account.uid
                         queryHomes(generation)
                     }
 
@@ -173,6 +199,7 @@ class TuyaActivationRepository(context: Context) {
 
     fun stopActivation() {
         operationGeneration++
+        finishPrepare()
         stopActivator()
     }
 
@@ -233,6 +260,7 @@ class TuyaActivationRepository(context: Context) {
                 override fun onSuccess(token: String) = onCurrent(generation) {
                     activationToken = token
                     this@TuyaActivationRepository.homeId = homeId
+                    finishPrepare()
                     listener?.onReady()
                 }
 
@@ -244,6 +272,7 @@ class TuyaActivationRepository(context: Context) {
     }
 
     private fun failure(stage: String, code: String, error: String) {
+        finishPrepare()
         var sanitized = error
         val token = activationToken
         if (!token.isNullOrEmpty()) sanitized = sanitized.replace(token, "[redacted]")
