@@ -53,8 +53,11 @@ jobs:
       - name: Build the signed release APK
         run: ./gradlew assembleRelease
 
+      - name: Name the APK after the app and version
+        run: cp app/build/outputs/apk/release/app-release.apk "Tuyeasie-${GITHUB_REF_NAME#v}.apk"
+
       - name: Upload APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: app/build/outputs/apk/release/app-release.apk
+          files: Tuyeasie-*.apk
