@@ -142,6 +142,9 @@ data class NetworkReport(
     // The version the device announced in its Tuya LAN broadcast, or the one Tuya Local connected with when it
     // announced none. Null until either is known.
     val protocolVersion: String?,
+    // Product key and UUID from the device's Tuya LAN broadcast. productKey can differ from Tuya Cloud's productId.
+    val productKey: String?,
+    val uuid: String?,
     val scannedAt: Long,
     val openPorts: List<OpenPort>,
     val onvif: OnvifInfo?,

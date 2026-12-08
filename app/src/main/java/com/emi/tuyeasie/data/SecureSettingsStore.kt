@@ -435,6 +435,8 @@ class SecureSettingsStore(context: Context) {
             ip = json.optText("ip"),
             addressSource = json.optText("addressSource")?.let(AddressSource::valueOf),
             protocolVersion = json.optText("protocolVersion"),
+            productKey = json.optText("productKey"),
+            uuid = json.optText("uuid"),
             scannedAt = json.getLong("scannedAt"),
             openPorts = (0 until ports.length()).map { index ->
                 val port = ports.getJSONObject(index)
@@ -470,6 +472,8 @@ class SecureSettingsStore(context: Context) {
             .put("ip", report.ip ?: JSONObject.NULL)
             .put("addressSource", report.addressSource?.name ?: JSONObject.NULL)
             .put("protocolVersion", report.protocolVersion.orNull())
+            .put("productKey", report.productKey.orNull())
+            .put("uuid", report.uuid.orNull())
             .put("scannedAt", report.scannedAt)
             .put("openPorts", JSONArray(report.openPorts.map {
                 JSONObject()

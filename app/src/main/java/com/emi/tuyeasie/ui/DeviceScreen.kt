@@ -361,7 +361,9 @@ private fun AdvancedCard(state: OnboardingUiState, viewModel: OnboardingViewMode
         Disclosure("Advanced") {
             CopyField("Device ID", device.deviceId) { copy("Tuya device ID", device.deviceId) }
             SecretField("Local key", device.localKey, state.showLocalKey, viewModel::toggleLocalKeyVisibility) { clipboard.setPrimaryClip(sensitiveClip("Tuya local key", device.localKey)) }
-            CopyField("Product ID", device.productId) { copy("Tuya product ID", device.productId) }
+            CopyField("Product ID (cloud)", device.productId) { copy("Tuya cloud product ID", device.productId) }
+            state.networkReport?.productKey?.let { CopyField("Product key (local)", it) { copy("Tuya local product key", it) } }
+            state.networkReport?.uuid?.let { CopyField("UUID", it) { copy("Tuya device UUID", it) } }
             state.networkReport?.protocolVersion?.let { CopyField("Protocol version", it) { copy("Tuya protocol version", it) } }
             device.category?.let { CopyField("Category", it) { copy("Tuya category", it) } }
             // Tuya reports an empty MAC for some devices.

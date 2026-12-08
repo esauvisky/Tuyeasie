@@ -5,7 +5,13 @@ import java.io.IOException
 
 class DeviceAddressException(message: String) : RuntimeException(message)
 
-data class DeviceAddress(val ip: String, val source: AddressSource, val protocolVersion: String?)
+data class DeviceAddress(
+    val ip: String,
+    val source: AddressSource,
+    val protocolVersion: String? = null,
+    val productKey: String? = null,
+    val uuid: String? = null
+)
 
 /** Finds a device's LAN address through Tuya LAN broadcast or ONVIF MAC discovery. Blocking. */
 class DeviceAddressResolver(private val context: Context) {
@@ -23,7 +29,7 @@ class DeviceAddressResolver(private val context: Context) {
         // when the Tuya SDK leaves hasLanCommunication set on the bean.
         if (capabilities.supportsTuyaLocal) {
             TuyaLanScanner.findDevice(deviceId)?.let { found ->
-                return DeviceAddress(found.ip, AddressSource.TUYA_LAN, found.protocolVersion)
+                return DeviceAddress(found.ip, AddressSource.TUYA_LAN, found.protocolVersion, found.productKey, found.uuid)
             }
             capabilities.mac?.let { mac ->
                 discoverByOnvifMac(mac, credentials)?.let { return it }
@@ -36,7 +42,7 @@ class DeviceAddressResolver(private val context: Context) {
         }
         if (capabilities.tuyaLan) {
             TuyaLanScanner.findDevice(deviceId)?.let { found ->
-                return DeviceAddress(found.ip, AddressSource.TUYA_LAN, found.protocolVersion)
+                return DeviceAddress(found.ip, AddressSource.TUYA_LAN, found.protocolVersion, found.productKey, found.uuid)
             }
         }
         if (mac == null) {

@@ -17,7 +17,9 @@ import javax.crypto.spec.SecretKeySpec
 
 data class LanDiscoveryResult(
     val ip: String,
-    val protocolVersion: String?
+    val protocolVersion: String?,
+    val productKey: String?,
+    val uuid: String?
 )
 
 object TuyaLanScanner {
@@ -146,6 +148,8 @@ object TuyaLanScanner {
         val gwId = json.getString("gwId") ?: return null
         val ip = json.getString("ip")?.takeIf { it.isNotBlank() } ?: fallbackIp ?: return null
         val version = json.getString("version")?.takeIf { it.isNotBlank() }
-        return gwId to LanDiscoveryResult(ip, version)
+        val productKey = json.getString("productKey")?.takeIf { it.isNotBlank() }
+        val uuid = json.getString("uuid")?.takeIf { it.isNotBlank() }
+        return gwId to LanDiscoveryResult(ip, version, productKey, uuid)
     }
 }

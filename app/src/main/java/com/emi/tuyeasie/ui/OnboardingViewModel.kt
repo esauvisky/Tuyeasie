@@ -31,6 +31,7 @@ import com.emi.tuyeasie.data.DiscoveredHomeAssistant
 import com.emi.tuyeasie.data.HomeAssistantDiscovery
 import com.emi.tuyeasie.data.HomeAssistantDiscoveryException
 import com.emi.tuyeasie.data.HotspotRepository
+import com.emi.tuyeasie.data.LanDiscoveryResult
 import com.emi.tuyeasie.data.NearbyNetwork
 import com.emi.tuyeasie.data.NetworkReport
 import com.emi.tuyeasie.data.ManualDataPoint
@@ -1235,6 +1236,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             ip = address.ip,
             addressSource = address.source,
             protocolVersion = address.protocolVersion,
+            productKey = address.productKey,
+            uuid = address.uuid,
             scannedAt = System.currentTimeMillis(),
             openPorts = ports,
             onvif = onvif,
@@ -1284,10 +1287,18 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             val tuyaPortOpen = report.openPorts.any { it.port == TUYA_LOCAL_PORT }
             val canProbe = handlers != null && IntegrationKeys.TUYA_LOCAL in handlers && capabilities.supportsTuyaLocal && report.ip != null && tuyaPortOpen
             var protocolVersion = report.protocolVersion
+            var productKey = report.productKey
+            var uuid = report.uuid
             val probe = if (!canProbe) null else try {
                 val device = checkNotNull(current.activatedDevice) { "Scan finished without an open device" }
                 val progress = { text: String -> viewModelScope.launch { updateIfCurrent { copy(scanProgress = text) } }; Unit }
-                if (protocolVersion == null) protocolVersion = announcedProtocolVersion(deviceId, progress)
+                if (protocolVersion == null) {
+                    discoverLanInfo(deviceId, progress)?.let { found ->
+                        protocolVersion = found.protocolVersion
+                        productKey = found.productKey ?: productKey
+                        uuid = found.uuid ?: uuid
+                    }
+                }
                 updateIfCurrent { copy(scanProgress = "Asking Tuya Local whether it has a profile for this device…") }
                 val announced = protocolVersion
                 val result = withContext(Dispatchers.IO) {
@@ -1301,7 +1312,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 null
             }
             if (scanGeneration.get() != generation) return@launch
-            val versioned = report.copy(protocolVersion = protocolVersion)
+            val versioned = report.copy(protocolVersion = protocolVersion, productKey = productKey, uuid = uuid)
             if (versioned != report) withContext(Dispatchers.IO) { store.saveNetworkReport(deviceId, versioned) }
             val recommendation = if (handlers == null) null else recommendTuyaIntegration(capabilities, probe)
             val adopted = if (current.onvifRecord == null && matchedCredentials != null) {
@@ -1379,9 +1390,14 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 launchNetworkScan(device.deviceId, capabilities, address)
                 return@launch
             }
-            // An address found through ONVIF carries no protocol version; the device still speaks the one known before.
-            val report = previous.copy(ip = address.ip, addressSource = address.source,
-                protocolVersion = address.protocolVersion ?: previous.protocolVersion)
+            // An address found through ONVIF carries no Tuya LAN metadata; keep whatever was learned earlier.
+            val report = previous.copy(
+                ip = address.ip,
+                addressSource = address.source,
+                protocolVersion = address.protocolVersion ?: previous.protocolVersion,
+                productKey = address.productKey ?: previous.productKey,
+                uuid = address.uuid ?: previous.uuid
+            )
             withContext(Dispatchers.IO) { store.saveNetworkReport(device.deviceId, report) }
             val online = PortScanner.isOnline(report)
             updateIfCurrent { copy(networkReport = report, online = online, scanStatus = ScanStatus.IDLE, scanProgress = null) }
@@ -1561,9 +1577,15 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             }
             try {
                 val usesTuyaProtocol = key == IntegrationKeys.TUYA_LOCAL || key == IntegrationKeys.LOCAL_TUYA
-                val announced = if (usesTuyaProtocol && report.protocolVersion == null) announcedProtocolVersion(device.deviceId, progress) else null
-                if (announced != null) saveProtocolVersion(device.deviceId, announced)
-                val versioned = if (announced != null) report.copy(protocolVersion = announced) else report
+                val found = if (usesTuyaProtocol && report.protocolVersion == null) discoverLanInfo(device.deviceId, progress) else null
+                val versioned = if (found != null) {
+                    saveLanInfo(device.deviceId, found)
+                    report.copy(
+                        protocolVersion = found.protocolVersion ?: report.protocolVersion,
+                        productKey = found.productKey ?: report.productKey,
+                        uuid = found.uuid ?: report.uuid
+                    )
+                } else report
                 update { copy(integrationProgress = integrationProgress - key) }
                 val record = current.onvifRecord
                 val association = withContext(Dispatchers.IO) {
@@ -1583,20 +1605,25 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // A scan saved before versions were recorded, or whose address came from ONVIF, has no protocol version, so the
-    // device is asked for it. Null when it stays silent; Tuya Local then tries each version in turn.
-    private suspend fun announcedProtocolVersion(deviceId: String, onProgress: (String) -> Unit): String? {
+    // A scan saved before versions were recorded, or whose address came from ONVIF, has no Tuya LAN broadcast
+    // metadata yet, so the device is asked for it. Null when it stays silent; Tuya Local then tries each version in turn.
+    private suspend fun discoverLanInfo(deviceId: String, onProgress: (String) -> Unit): LanDiscoveryResult? {
         onProgress("Asking the device for its Tuya protocol version…")
-        return withContext(Dispatchers.IO) { TuyaLanScanner.findDevice(deviceId) }?.protocolVersion
+        return withContext(Dispatchers.IO) { TuyaLanScanner.findDevice(deviceId) }
     }
 
     // Applied to the report as it is now, not to a copy read earlier: a scan may have replaced it meanwhile.
-    private suspend fun saveProtocolVersion(deviceId: String, version: String) {
+    private suspend fun saveLanInfo(deviceId: String, found: LanDiscoveryResult) {
+        fun NetworkReport.merge() = copy(
+            protocolVersion = found.protocolVersion ?: protocolVersion,
+            productKey = found.productKey ?: productKey,
+            uuid = found.uuid ?: uuid
+        )
         withContext(Dispatchers.IO) {
             val saved = checkNotNull(store.loadNetworkReport(deviceId)) { "No saved scan for $deviceId" }
-            store.saveNetworkReport(deviceId, saved.copy(protocolVersion = version))
+            store.saveNetworkReport(deviceId, saved.merge())
         }
-        update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.copy(protocolVersion = version)) else this }
+        update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.merge()) else this }
     }
 
     /** Asks whether to install the missing Tuya integrations, after checking whether Marketplace or HACS is available. */
