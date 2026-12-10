@@ -21,6 +21,14 @@ https://github.com/user-attachments/assets/5b8c5b6d-fb3d-4311-a162-6141abe97b28
 
 Devices go into Home Assistant through [Tuya Local](https://github.com/make-all/tuya-local) or [Local Tuya](https://github.com/xZetsubou/hass-localtuya); with Home Assistant Marketplace or HACS available, the app installs whichever is missing inline. The phone and Home Assistant must be on the same network. Pairing uses the internet once; after that the device is controlled locally.
 
+## How it works
+
+Tuya firmware requires a one-time cloud handshake during pairing to generate and return each device's local key. Instead of sending you through Tuya's developer portal and expiring IoT trial, Tuyeasie uses Tuya's Android App SDK (the same one Smart Life uses) with a background guest session to pair the device and read its local key, device ID, schema, and LAN protocol version.
+
+- **Local after setup.** Once Tuyeasie hands those credentials to Home Assistant (Tuya Local, Local Tuya, ONVIF, or Generic Camera), all control happens 100% over your LAN. Tuyeasie is not in the loop afterwards, and you can block the device from the internet on your router/VLAN just like any other local Tuya setup.
+- **What happens if Tuya blocks the API again.** Your already-paired Home Assistant devices keep working locally without interruption, because Home Assistant already has their local keys and talks directly to them on your LAN. Only pairing *new* devices (or cloud-side actions inside Tuyeasie like renaming or unpairing) touches Tuya's servers.
+- **Why this auth flow is harder for Tuya to break.** Tuyeasie uses the same guest-session flow Smart Life uses for its own "Try Now" mode (except for strong-bind devices like cameras and locks, where Tuya requires a registered email account).
+
 ## Features
 
 - **Pair from your phone, no signup required.** Bluetooth and Wi-Fi hotspot pairing without Smart Life or a Tuya developer account. Uses a single Tuya account per phone: starts with a temporary guest session for normal devices, and upgrades in place (or transfers devices to an existing account) only when a camera, lock, or other strong-bind device requires a registered account.
@@ -44,6 +52,14 @@ Choose how each camera goes into Home Assistant:
 - **Generic Camera** for each verified RTSP stream, with entity IDs derived from the device name (such as `camera.garage_camera` and `camera.garage_camera_substream`).
 
 These can be combined: use Tuya Local for controls and ONVIF or Generic Camera for video, or add several integrations for the same device.
+
+## Technical details (for nerds)
+
+- **Pairing & key extraction:** Supports Bluetooth multi-mode and Wi-Fi AP hotspot onboarding using Tuya's consumer Android SDK rather than the developer IoT portal. Once activated, the device's `devId`, `localKey`, `productId`, and DP schema are read once; Tuya's session and credentials are stored locally in Android `EncryptedSharedPreferences`. Devices that Tuya requires a registered account for (such as cameras and locks) are detected automatically during pairing.
+- **Real LAN protocol version & discovery:** Tuya's cloud only reports the *cloud* protocol version (`2.2`/`2.3`), not the LAN version. Tuyeasie listens on UDP `6666`/`6667` and actively probes UDP `7000` (for silent protocol 3.5 devices) to read the actual LAN version (`3.3`/`3.4`/`3.5`), local IP, product key, and UUID. It never sends `auto` to Tuya Local (which can hang for minutes on 3.5 devices), instead trying explicit versions sequentially so single-connection Tuya devices are never contended. Service discovery checks common ports plus WS-Discovery (UDP `3702`), with an optional full 65,535-port TCP sweep.
+- **Camera DP & ONVIF probing:** Camera DP IDs vary across products, so Tuyeasie resolves them dynamically by schema code before enabling ONVIF. It repairs malformed ONVIF XML from budget camera firmware during probing and verifies main/substream RTSP feeds before registering them.
+- **Home Assistant automation & IP updates:** Talks directly to Home Assistant's REST config-flow, options-flow, reconfigure, and WebSocket APIs (including installing missing `tuya_local` / `localtuya` through Home Assistant Marketplace or HACS). On sync, it reads the configured host of Tuya Local, ONVIF, and Generic Camera entries so an IP change on the LAN can be pushed to all of them in one tap.
+- **Encrypted backups:** Exported settings backups keep identifiers readable while sealing tokens, passwords, session data, and stream URLs with AES-256-GCM (PBKDF2-HMAC-SHA256, 210,000 iterations when a passphrase is provided).
 
 ## Limitations
 
