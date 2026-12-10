@@ -169,8 +169,22 @@ data class OnboardingUiState(
     val scanProgress: String? = null,
     val scanFraction: Float? = null,
     val scanError: String? = null,
-    val networkReport: NetworkReport? = null
+    val networkReport: NetworkReport? = null,
+    /** The host each added entry connects to, as read from Home Assistant, by integration key. Local Tuya is absent. */
+    val homeAssistantHosts: Map<String, String> = emptyMap()
 ) {
+    /**
+     * The old host of every added entry that still connects elsewhere while the device answers at its current IP, by
+     * integration key.
+     */
+    val staleHosts: Map<String, String>
+        get() {
+            val ip = networkReport?.ip ?: return emptyMap()
+            if (online != true) return emptyMap()
+            val added = integrationOptions.filter { it.status == IntegrationStatus.ADDED }.map { it.key }.toSet()
+            return homeAssistantHosts.filter { (key, host) -> key in added && host != ip }
+        }
+
     /** The running change's label for this row, or null when the row is not the one changing. */
     fun mutationFor(deviceId: String, integrationKey: String): DeviceMutation? =
         mutation?.takeIf { it.deviceId == deviceId && it.integrationKey == integrationKey }
@@ -225,6 +239,7 @@ private fun OnboardingUiState.withoutDeviceState() = copy(
     onvifRecord = null,
     showOnvifPassword = false,
     networkReport = null,
+    homeAssistantHosts = emptyMap(),
     scanStatus = ScanStatus.IDLE,
     scanProgress = null,
     scanFraction = null,
@@ -1149,6 +1164,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 capabilities = capabilities,
                 integrationOptions = options,
                 networkReport = store.loadNetworkReport(device.deviceId),
+                homeAssistantHosts = emptyMap(),
                 manualDataPoints = capabilities.dataPoints.associate { it.id to ManualDataPoint(it.id, null) },
                 dataPointsError = null,
                 onvifRecord = existing,
@@ -1328,6 +1344,19 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             val association = live[option.entryId] ?: return@map option.removed()
             option.copy(deviceRegistryId = association.deviceRegistryId, openUrl = association.openUrl)
         }
+        // Local Tuya follows a device's broadcasts to a new IP by itself, and editing its host means resubmitting every entity.
+        val hosts = withContext(Dispatchers.IO) {
+            synced.filter { it.status == IntegrationStatus.ADDED && it.key != IntegrationKeys.LOCAL_TUYA }.associate { option ->
+                val entryId = checkNotNull(option.entryId) { "Added ${option.key} has no entry ID" }
+                option.key to when (val handler = checkNotNull(option.handler) { "Added ${option.key} has no handler" }) {
+                    IntegrationKeys.TUYA_LOCAL -> homeAssistantClient.tuyaLocalHost(entryId)
+                    IntegrationKeys.ONVIF -> homeAssistantClient.onvifAddress(entryId).first
+                    IntegrationKeys.GENERIC -> homeAssistantClient.genericCameraHost(entryId)
+                    else -> error("No host reader for $handler")
+                }
+            }
+        }
+        update { if (activatedDevice?.deviceId == deviceId) copy(homeAssistantHosts = hosts) else this }
         if (synced == saved) return@withLock
         withContext(Dispatchers.IO) { store.saveIntegrationOptions(deviceId, synced) }
         update { if (activatedDevice?.deviceId == deviceId) copy(integrationOptions = synced) else this }
@@ -2001,21 +2030,18 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
                 if (key == IntegrationKeys.TUYA_LOCAL) {
+                    val host = checkNotNull(versioned.ip) { "Tuya Local needs a LAN address" }
                     // The scan-time profile check holds the same lock; it ends on its own within seconds.
                     if (tuyaLocalFlowLock.isLocked) setMutationProgress("Waiting for the Tuya Local check to finish…")
                     val result = tuyaLocalFlowLock.withLock {
                         setMutationProgress("Adding…")
                         withContext(Dispatchers.IO) {
-                            homeAssistantClient.addTuyaLocal(
-                                device,
-                                checkNotNull(versioned.ip) { "Tuya Local needs a LAN address" },
-                                versioned.protocolVersion,
-                                onProgress = ::setMutationProgress
-                            )
+                            homeAssistantClient.addTuyaLocal(device, host, versioned.protocolVersion, onProgress = ::setMutationProgress)
                         }
                     }
                     if (result.profiles.isNotEmpty()) saveTuyaLocalProfiles(device.deviceId, report, result.profiles)
                     persistIntegration(device.deviceId, option) { it.added(result.association, result.profile) }
+                    rememberHomeAssistantHost(device.deviceId, key, host)
                 } else {
                     val association = withContext(Dispatchers.IO) {
                         val credentials = record?.let { Credentials(it.username, it.password) }
@@ -2023,6 +2049,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                         homeAssistantClient.addIntegration(option, device, versioned, credentials, capabilities.dataPoints)
                     }
                     persistIntegration(device.deviceId, option) { it.added(association, null) }
+                    // The new entry's host is read on the next sync; a host left from an earlier entry no longer applies.
+                    update { if (activatedDevice?.deviceId == device.deviceId) copy(homeAssistantHosts = homeAssistantHosts - key) else this }
                 }
             } catch (e: HomeAssistantException) {
                 val unsupported = key == IntegrationKeys.TUYA_LOCAL && e.error == HomeAssistantError.UNSUPPORTED_PROFILE
@@ -2046,6 +2074,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         val option = current.integrationOptions.single { it.key == IntegrationKeys.TUYA_LOCAL }
         check(option.status == IntegrationStatus.ADDED) { "Tuya Local is not added" }
         val entryId = checkNotNull(option.entryId) { "Added Tuya Local has no entry ID" }
+        val host = checkNotNull(report.ip) { "Tuya Local needs a LAN address" }
         beginMutation(device.deviceId, IntegrationKeys.TUYA_LOCAL, "Changing profile to ${profile.label}…")
         viewModelScope.launch {
             var removedOld = false
@@ -2056,7 +2085,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     withContext(Dispatchers.IO) {
                         homeAssistantClient.addTuyaLocal(
                             device,
-                            checkNotNull(report.ip) { "Tuya Local needs a LAN address" },
+                            host,
                             report.protocolVersion,
                             preferredType = profile.value,
                             onProgress = ::setMutationProgress
@@ -2065,6 +2094,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 if (result.profiles.isNotEmpty()) saveTuyaLocalProfiles(device.deviceId, report, result.profiles)
                 persistIntegration(device.deviceId, option) { it.added(result.association, result.profile) }
+                rememberHomeAssistantHost(device.deviceId, IntegrationKeys.TUYA_LOCAL, host)
             } catch (e: HomeAssistantException) {
                 if (removedOld) persistIntegration(device.deviceId, option) { it.removed().copy(status = IntegrationStatus.FAILED, error = e.publicMessage) }
                 else update { copy(notice = "Could not change the Tuya Local profile: ${e.publicMessage}") }
@@ -2073,6 +2103,58 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
     }
+
+    /**
+     * Points every added entry that still connects to an old address at the device's current IP. Each integration is
+     * updated on its own; the ones that fail are listed in one notice.
+     */
+    fun updateHomeAssistantAddresses() {
+        val device = checkNotNull(current.activatedDevice) { "No device for address update" }
+        val report = checkNotNull(current.networkReport) { "No completed device scan" }
+        val ip = checkNotNull(report.ip) { "No current address" }
+        val stale = current.staleHosts
+        check(stale.isNotEmpty()) { "Every entry already uses $ip" }
+        val options = current.integrationOptions.filter { it.key in stale }
+        beginMutation(device.deviceId, null, "Updating Home Assistant to $ip…")
+        viewModelScope.launch {
+            val credentials = withContext(Dispatchers.IO) { preferredCredentials(device.deviceId) } ?: Credentials.DEFAULT
+            val failures = mutableListOf<String>()
+            try {
+                for (option in options) {
+                    val entryId = checkNotNull(option.entryId) { "Added ${option.key} has no entry ID" }
+                    setMutationProgress("Updating ${option.label} to $ip…")
+                    try {
+                        when (val handler = checkNotNull(option.handler) { "Added ${option.key} has no handler" }) {
+                            IntegrationKeys.TUYA_LOCAL -> {
+                                val association = tuyaLocalFlowLock.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        homeAssistantClient.updateTuyaLocalHost(device, entryId, ip, report.protocolVersion, ::setMutationProgress)
+                                    }
+                                }
+                                persistIntegration(device.deviceId, option) { it.added(association, null) }
+                            }
+                            IntegrationKeys.ONVIF -> withContext(Dispatchers.IO) {
+                                homeAssistantClient.updateOnvifHost(entryId, ip, credentials.username, credentials.password)
+                            }
+                            IntegrationKeys.GENERIC -> withContext(Dispatchers.IO) {
+                                homeAssistantClient.updateGenericCameraHost(entryId, ip, credentials.username, credentials.password)
+                            }
+                            else -> error("No address update for $handler")
+                        }
+                        rememberHomeAssistantHost(device.deviceId, option.key, ip)
+                    } catch (e: HomeAssistantException) {
+                        failures += "${option.label}: ${e.publicMessage}"
+                    }
+                }
+            } finally {
+                endMutation()
+            }
+            if (failures.isNotEmpty()) update { copy(notice = "Not updated to $ip. " + failures.joinToString(" ")) }
+        }
+    }
+
+    private fun rememberHomeAssistantHost(deviceId: String, key: String, host: String) =
+        update { if (activatedDevice?.deviceId == deviceId) copy(homeAssistantHosts = homeAssistantHosts + (key to host)) else this }
 
     /** Removes the Tuya Local entry in Home Assistant and adds the device through Local Tuya instead, as one change. */
     fun switchTuyaLocalToLocalTuya() {

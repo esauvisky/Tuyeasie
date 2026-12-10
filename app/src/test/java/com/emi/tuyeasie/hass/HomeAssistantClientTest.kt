@@ -119,6 +119,58 @@ class HomeAssistantClientTest {
     }
 
     @Test
+    fun readsCurrentHostFromTuyaLocalOptionsForm() {
+        val form = JSON.parseObject(
+            """
+            {"type":"form","step_id":"user","errors":{},"data_schema":[
+              {"name":"local_key","required":true,"default":"0123456789abcdef","type":"string"},
+              {"name":"host","required":true,"default":"192.168.1.77","type":"string"},
+              {"name":"protocol_version","required":true,"default":"3.5","type":"select","options":[["auto","auto"],["3.5","3.5"]]},
+              {"name":"poll_only","required":true,"default":false,"type":"boolean"}
+            ]}
+            """.trimIndent()
+        )
+
+        assertEquals("192.168.1.77", HomeAssistantProtocol.tuyaLocalOptionsHost(form))
+    }
+
+    @Test
+    fun readsSuggestedValuesFromGenericCameraOptionsFormIncludingSection() {
+        val form = JSON.parseObject(
+            """
+            {"type":"form","step_id":"init","errors":{},"data_schema":[
+              {"name":"stream_source","optional":true,"type":"string","description":{"suggested_value":"rtsp://admin:p@ss@192.168.1.50:554/main"}},
+              {"name":"still_image_url","optional":true,"type":"string"},
+              {"name":"username","optional":true,"type":"string","description":{"suggested_value":"admin"}},
+              {"name":"password","optional":true,"type":"string"},
+              {"name":"advanced","required":true,"type":"expandable","expanded":false,"schema":[
+                {"name":"framerate","required":true,"type":"float","description":{"suggested_value":2}},
+                {"name":"verify_ssl","required":true,"type":"boolean","description":{"suggested_value":true}}
+              ]}
+            ]}
+            """.trimIndent()
+        )
+
+        assertEquals(
+            mapOf(
+                "stream_source" to "rtsp://admin:p@ss@192.168.1.50:554/main",
+                "username" to "admin",
+                "advanced" to mapOf("framerate" to 2, "verify_ssl" to true)
+            ),
+            HomeAssistantProtocol.suggestedValues(form)
+        )
+    }
+
+    @Test
+    fun replacesOnlyTheHostOfStreamUrls() {
+        val url = "rtsp://admin:p@ss:w@192.168.1.50:554/main?channel=1"
+
+        assertEquals("192.168.1.50", HomeAssistantProtocol.urlHost(url))
+        assertEquals("rtsp://admin:p@ss:w@192.168.1.77:554/main?channel=1", HomeAssistantProtocol.withUrlHost(url, "192.168.1.50", "192.168.1.77"))
+        assertEquals("http://192.168.1.77/snap.jpg", HomeAssistantProtocol.withUrlHost("http://192.168.1.50/snap.jpg", "192.168.1.50", "192.168.1.77"))
+    }
+
+    @Test
     fun mapsOnvifConfigureErrorsAndAbortsToMessagesWithHomeAssistantKeys() {
         val authFailed = HomeAssistantProtocol.onvifFlowFailure(
             JSON.parseObject(

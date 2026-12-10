@@ -565,6 +565,32 @@ class HomeAssistantClient(
         return null
     }
 
+    /** The host a Tuya Local entry connects to, read from its options form, which is deleted without changing anything. */
+    fun tuyaLocalHost(entryId: String): String {
+        val form = postFlow("/api/config/config_entries/options/flow", mapOf("handler" to entryId))
+        val flowId = form.getString("flow_id")
+            ?: throw invalidResponse("Home Assistant returned no Tuya Local options flow ID.")
+        try {
+            requireFlowStep(form, "user")
+            return HomeAssistantProtocol.tuyaLocalOptionsHost(form)
+        } finally {
+            httpRequest("DELETE", "/api/config/config_entries/options/flow/$flowId", null)
+        }
+    }
+
+    /** Points an existing Tuya Local entry at [host]; the entry reloads on the new address. */
+    fun updateTuyaLocalHost(
+        device: ActivatedDevice,
+        entryId: String,
+        host: String,
+        lanProtocolVersion: String?,
+        onProgress: (String) -> Unit
+    ): HaEntryAssociation = withVerifiedSession { session ->
+        updateTuyaLocalOptions(entryId, host, device.localKey, lanProtocolVersion, onProgress)
+        check(awaitLoadedEntry(session, device) == entryId) { "Tuya Local reloaded a different entry than $entryId" }
+        entryAssociation(device.deviceId, entryId, IntegrationKeys.TUYA_LOCAL)
+    }
+
     private fun updateTuyaLocalOptions(
         entryId: String,
         host: String,
@@ -900,18 +926,80 @@ class HomeAssistantClient(
         for (index in 0 until entries.size) {
             val entryId = entries.getJSONObject(index).getString("entry_id")
                 ?: throw invalidResponse("An ONVIF entry has no entry ID.")
-            val form = postFlow("/api/config/config_entries/flow", mapOf("handler" to "onvif", "entry_id" to entryId))
-            val flowId = form.getString("flow_id")
-                ?: throw invalidResponse("Home Assistant returned no ONVIF reconfigure flow ID.")
-            val address = try {
-                requireFlowStep(form, "reconfigure")
-                HomeAssistantProtocol.onvifReconfigureAddress(form)
-            } finally {
-                httpRequest("DELETE", "/api/config/config_entries/flow/$flowId", null)
-            }
-            if (address == host to port) return entryId
+            if (onvifAddress(entryId) == host to port) return entryId
         }
         return null
+    }
+
+    /** The host and port an ONVIF entry connects to, read from its reconfigure form, which is deleted unchanged. */
+    fun onvifAddress(entryId: String): Pair<String, Int> {
+        val form = postFlow("/api/config/config_entries/flow", mapOf("handler" to "onvif", "entry_id" to entryId))
+        val flowId = form.getString("flow_id")
+            ?: throw invalidResponse("Home Assistant returned no ONVIF reconfigure flow ID.")
+        try {
+            requireFlowStep(form, "reconfigure")
+            return HomeAssistantProtocol.onvifReconfigureAddress(form)
+        } finally {
+            httpRequest("DELETE", "/api/config/config_entries/flow/$flowId", null)
+        }
+    }
+
+    /** Points an ONVIF entry at [host], keeping its port. Home Assistant checks that the camera there is the same device. */
+    fun updateOnvifHost(entryId: String, host: String, username: String, password: String) {
+        val form = postFlow("/api/config/config_entries/flow", mapOf("handler" to "onvif", "entry_id" to entryId))
+        requireFlowStep(form, "reconfigure")
+        val flowPath = "/api/config/config_entries/flow/" +
+            (form.getString("flow_id") ?: throw invalidResponse("Home Assistant returned no ONVIF reconfigure flow ID."))
+        val port = HomeAssistantProtocol.onvifReconfigureAddress(form).second
+        val result = postFlow(flowPath, mapOf("host" to host, "port" to port, "username" to username, "password" to password))
+        if (result.getString("type") == "abort" && result.getString("reason") == "reconfigure_successful") return
+        if (result.getString("type") == "form") httpRequest("DELETE", flowPath, null)
+        throw HomeAssistantProtocol.onvifFlowFailure(result)
+    }
+
+    /** The host of a Generic Camera entry's stream URL, read from its options form, which is deleted unchanged. */
+    fun genericCameraHost(entryId: String): String {
+        val form = postFlow("/api/config/config_entries/options/flow", mapOf("handler" to entryId))
+        val flowId = form.getString("flow_id")
+            ?: throw invalidResponse("Home Assistant returned no camera options flow ID.")
+        try {
+            requireFlowStep(form, "init")
+            val stream = HomeAssistantProtocol.suggestedValues(form)["stream_source"] as? String
+                ?: throw invalidResponse("The camera options form has no stream URL.")
+            return HomeAssistantProtocol.urlHost(stream)
+        } finally {
+            httpRequest("DELETE", "/api/config/config_entries/options/flow/$flowId", null)
+        }
+    }
+
+    /**
+     * Moves a Generic Camera entry's stream and still-image URLs from their current host to [host]. The password is
+     * a secret the form does not echo back, so the credentials are sent again.
+     */
+    fun updateGenericCameraHost(entryId: String, host: String, username: String, password: String) {
+        val form = postFlow("/api/config/config_entries/options/flow", mapOf("handler" to entryId))
+        requireFlowStep(form, "init")
+        val flowPath = "/api/config/config_entries/options/flow/" +
+            (form.getString("flow_id") ?: throw invalidResponse("Home Assistant returned no camera options flow ID."))
+        val current = HomeAssistantProtocol.suggestedValues(form)
+        val stream = current["stream_source"] as? String
+            ?: throw invalidResponse("The camera options form has no stream URL.")
+        val oldHost = HomeAssistantProtocol.urlHost(stream)
+        val moved = current + mapOf(
+            "stream_source" to HomeAssistantProtocol.withUrlHost(stream, oldHost, host),
+            "username" to username,
+            "password" to password
+        ) + ((current["still_image_url"] as? String)
+            // The app never sets a still URL; one the user set may point at another host on purpose.
+            ?.takeIf { HomeAssistantProtocol.urlHost(it) == oldHost }
+            ?.let { mapOf("still_image_url" to HomeAssistantProtocol.withUrlHost(it, oldHost, host)) } ?: emptyMap())
+        val confirm = postFlow(flowPath, moved)
+        if (confirm.getString("type") != "form" || confirm.getString("step_id") != "user_confirm") {
+            if (confirm.getString("type") == "form") httpRequest("DELETE", flowPath, null)
+            throw flowFailure(confirm)
+        }
+        val done = postFlow(flowPath, mapOf("confirmed_ok" to true))
+        if (done.getString("type") != "create_entry") throw flowFailure(done)
     }
 
     private fun createOnvifFlowEntry(name: String, host: String, port: Int, username: String, password: String): String {
@@ -1513,6 +1601,46 @@ internal object HomeAssistantProtocol {
             .getJSONObject("description")?.get("suggested_value")
             ?: throw invalidResponse("The ONVIF reconfigure form has no current $name.")
         return suggested("host") as String to suggested("port") as Int
+    }
+
+    /** Every field's current value in a form built with suggested values, with sections as nested maps. */
+    fun suggestedValues(form: JSONObject): Map<String, Any?> {
+        fun read(schema: JSONArray): Map<String, Any?> =
+            (0 until schema.size).map { schema.getJSONObject(it) }.mapNotNull { field ->
+                val name = checkNotNull(field.getString("name")) { "A form field has no name" }
+                if (field.getString("type") == "expandable") return@mapNotNull name to read(field.getJSONArray("schema"))
+                val description = field.getJSONObject("description") ?: return@mapNotNull null
+                if (!description.containsKey("suggested_value")) return@mapNotNull null
+                name to description.get("suggested_value")
+            }.toMap()
+        return read(form.getJSONArray("data_schema") ?: throw invalidResponse("The form has no schema."))
+    }
+
+    /** The host of a URL such as `rtsp://user:pass@192.168.1.5:554/stream`, read without URL-decoding the user info. */
+    fun urlHost(url: String): String {
+        val authority = url.substringAfter("://").substringBefore('/')
+        return authority.substringAfterLast('@').substringBefore(':')
+    }
+
+    fun withUrlHost(url: String, oldHost: String, newHost: String): String {
+        check(urlHost(url) == oldHost) { "URL host is not $oldHost" }
+        val scheme = url.substringBefore("://") + "://"
+        val authority = url.substringAfter("://").substringBefore('/')
+        val rest = url.substringAfter("://").removePrefix(authority)
+        val userInfo = if ('@' in authority) authority.substringBeforeLast('@') + "@" else ""
+        val hostPort = authority.substringAfterLast('@')
+        val port = if (':' in hostPort) ":" + hostPort.substringAfter(':') else ""
+        return scheme + userInfo + newHost + port + rest
+    }
+
+    // Tuya Local's options form defaults each field to the entry's current value (tuya_local/config_flow.py OptionsFlowHandler).
+    fun tuyaLocalOptionsHost(form: JSONObject): String {
+        val schema = form.getJSONArray("data_schema")
+            ?: throw invalidResponse("The Tuya Local options form has no schema.")
+        return (0 until schema.size).map { schema.getJSONObject(it) }
+            .single { it.getString("name") == "host" }
+            .getString("default")
+            ?: throw invalidResponse("The Tuya Local options form has no current host.")
     }
 
     // Errors and aborts produced by the ONVIF configure step (homeassistant/components/onvif/config_flow.py).

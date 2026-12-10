@@ -348,13 +348,27 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                 )
             } else CardText("Nothing on this device can be added to Home Assistant.")
         }
+        val staleHosts = state.staleHosts
+        if (staleHosts.isNotEmpty()) {
+            val ip = checkNotNull(state.networkReport?.ip) { "Stale hosts without a current address" }
+            EntityRow(
+                icon = { EntityIcon(categoryIcon(device.category), RowTone.FAILED) },
+                title = "Address changed",
+                state = "The device is now at $ip. Home Assistant still connects to the old address.",
+                tone = RowTone.FAILED
+            ) {
+                CardAction("Update IP", { viewModel.updateHomeAssistantAddresses() }, enabled = !changeLocked)
+            }
+        }
         val recommendedKey = state.tuyaRecommendation?.key
         state.integrationOptions
             .sortedByDescending { it.status == IntegrationStatus.AVAILABLE && it.key == recommendedKey }
             .forEach { option ->
                 val running = state.mutationFor(device.deviceId, option.key)
+                val staleHost = staleHosts[option.key]
                 val tone = when {
                     running != null -> RowTone.WORKING
+                    staleHost != null -> RowTone.FAILED
                     option.status == IntegrationStatus.ADDED -> RowTone.OK
                     option.status == IntegrationStatus.FAILED -> RowTone.FAILED
                     else -> RowTone.NEUTRAL
@@ -365,6 +379,7 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                     title = if (recommended) "${option.label} (Recommended)" else option.label,
                     state = when {
                         running != null -> running.progress
+                        staleHost != null -> "Added · still connects to $staleHost"
                         option.status == IntegrationStatus.ADDED -> option.profile?.let { "Added · ${it.label}" } ?: "Added to Home Assistant"
                         option.status == IntegrationStatus.FAILED -> checkNotNull(option.error)
                         sharesTuyaConnection(option.key, state) != null ->
