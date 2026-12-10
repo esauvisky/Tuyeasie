@@ -337,7 +337,8 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
             StatusLine(if (mutation.deviceId == device.deviceId) mutation.progress else "Finishing a change on another device…", busy = true)
         }
         val scanning = state.scanStatus == ScanStatus.SCANNING
-        if (state.integrationOptions.isEmpty()) {
+        val missingTuya = state.missingTuyaIntegrations
+        if (state.integrationOptions.isEmpty() && missingTuya.isEmpty()) {
             if (scanning) {
                 EntityRow(
                     icon = { EntityIcon(categoryIcon(device.category), RowTone.WORKING, busy = true) },
@@ -389,7 +390,19 @@ private fun HomeAssistantIntegrationsCard(state: OnboardingUiState, viewModel: O
                     }
                 }
             }
-        MissingRecommendationRow(state, viewModel)
+        missingTuya
+            .sortedByDescending { it == recommendedKey }
+            .forEach { key ->
+                val recommended = key == recommendedKey
+                val label = checkNotNull(TUYA_INTEGRATION_LABELS[key]) { "No label for $key" }
+                EntityRow(
+                    icon = { EntityIcon(categoryIcon(device.category), RowTone.NEUTRAL) },
+                    title = if (recommended) "$label (Recommended)" else label,
+                    state = if (recommended) "${checkNotNull(state.tuyaRecommendation).reason} · Not installed" else "Not installed"
+                ) {
+                    CardAction("Install", { viewModel.offerInstall(key) }, enabled = !changeLocked && state.installProgress == null)
+                }
+            }
         if (state.integrationOptions.any { it.status == IntegrationStatus.ADDED }) {
             Text(
                 "Hold an added integration to remove it from Home Assistant.",
@@ -444,46 +457,31 @@ private fun sharesTuyaConnection(key: String, state: OnboardingUiState): String?
     return state.integrationOptions.firstOrNull { it.key == other && it.status == IntegrationStatus.ADDED }?.label
 }
 
-// The better integration for this device is not installed in Home Assistant, so it has no row to add it from.
-@Composable
-private fun MissingRecommendationRow(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    val recommendation = state.tuyaRecommendation ?: return
-    val handlers = state.homeAssistantHandlers ?: return
-    if (recommendation.key in handlers) return
-    EntityRow(
-        icon = { EntityIcon(categoryIcon(state.activatedDevice?.category), RowTone.NEUTRAL) },
-        title = "${checkNotNull(TUYA_INTEGRATION_LABELS[recommendation.key]) { "No label for ${recommendation.key}" }} (Recommended)",
-        state = "${recommendation.reason} · Not installed"
-    ) {
-        CardAction("Install", { viewModel.offerInstall(listOf(recommendation.key)) }, enabled = state.installProgress == null)
-    }
-}
-
-/** Offers to install missing Tuya integrations through Marketplace or HACS, or explains how to get HACS first. */
+/** Offers to install a missing Tuya integration through Marketplace or HACS, or explains how to install it manually. */
 @Composable
 fun InstallIntegrationsDialog(state: OnboardingUiState, viewModel: OnboardingViewModel) {
     val offer = state.installOffer ?: return
     val uriHandler = LocalUriHandler.current
-    val names = offer.keys.joinToString(" and ") { checkNotNull(TUYA_INTEGRATION_LABELS[it]) { "No label for $it" } }
+    val name = checkNotNull(TUYA_INTEGRATION_LABELS[offer.key]) { "No label for ${offer.key}" }
     val installing = state.installProgress != null
     val store = offer.store
     AlertDialog(
         onDismissRequest = { if (!installing) viewModel.dismissInstallOffer() },
-        title = { Text("Install $names?") },
+        title = { Text("Install $name?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when (store) {
                     IntegrationStore.MARKETPLACE -> Text(
-                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
-                            "Tuyeasie can install them through Home Assistant Marketplace. If Home Assistant needs a restart to load them, it will be offline for a minute or two."
+                        "You need to install $name from Home Assistant Marketplace before adding this device. " +
+                            "Tuyeasie will attempt to install it for you. If Home Assistant needs a restart to load it, it will be offline for a minute or two."
                     )
                     IntegrationStore.HACS -> Text(
-                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
-                            "Tuyeasie can install them through HACS. Home Assistant then restarts, which takes it offline for a minute or two."
+                        "You need to download $name from HACS before adding this device. " +
+                            "Tuyeasie will attempt to download it for you. Home Assistant then restarts, which takes it offline for a minute or two."
                     )
                     null -> Text(
-                        "Your Home Assistant doesn't have $names, which Tuyeasie uses to add Tuya devices. " +
-                            "Installing them needs Home Assistant Marketplace (2026.11+) or HACS, neither of which is set up in your Home Assistant."
+                        "You need to install $name from Home Assistant Marketplace (2026.11+) or HACS before adding this device, " +
+                            "but neither is set up in your Home Assistant. Install it manually in Home Assistant, then rescan this device."
                     )
                 }
                 state.installProgress?.let { StatusLine(it, busy = true) }

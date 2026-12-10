@@ -164,6 +164,17 @@ data class OnboardingUiState(
             return recommendTuyaIntegration(checkNotNull(capabilities) { "A device report without capabilities" }, report.tuyaLocalProfiles)
         }
 
+    /** Tuya integrations this device can use that are not installed in Home Assistant. */
+    val missingTuyaIntegrations: List<String>
+        get() {
+            val report = networkReport ?: return emptyList()
+            val handlers = homeAssistantHandlers ?: return emptyList()
+            val caps = checkNotNull(capabilities) { "A device report without capabilities" }
+            if (!settings.homeAssistantConfigured || !caps.supportsTuyaLocal || report.openPorts.none { it.port == TUYA_LOCAL_PORT }) return emptyList()
+            val present = integrationOptions.mapTo(mutableSetOf()) { it.key }
+            return TUYA_INTEGRATION_LABELS.keys.filter { it !in handlers && it !in present }
+        }
+
     val pairingActive: Boolean
         get() = stage == PairStage.PAIRING || hotspotStatus == HotspotStatus.CONNECTING ||
             activationStatus == ActivationStatus.ACTIVATING || activationStatus == ActivationStatus.IMPORTING ||
@@ -180,8 +191,8 @@ data class OnboardingUiState(
  */
 data class DeviceMutation(val deviceId: String, val integrationKey: String?, val progress: String)
 
-/** Tuya integrations Home Assistant lacks, and the store available to install them (or null if none). */
-data class InstallOffer(val keys: List<String>, val store: IntegrationStore?)
+/** A Tuya integration Home Assistant lacks, and the store available to install it (or null if none). */
+data class InstallOffer(val key: String, val store: IntegrationStore?)
 
 private fun OnboardingUiState.withoutDeviceState() = copy(
     homeAssistantHandlers = null,
@@ -578,9 +589,6 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                         connectionError = null
                     )
                 }
-                val handlers = withContext(Dispatchers.IO) { homeAssistantClient.availableFlowHandlers() }
-                val missing = TUYA_INTEGRATION_LABELS.keys.filter { it !in handlers }
-                if (missing.isNotEmpty()) offerInstall(missing)
                 if (current.stage == PairStage.SETUP) enterNearby()
             } catch (exception: HomeAssistantException) {
                 update {
@@ -2019,9 +2027,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         update { if (activatedDevice?.deviceId == deviceId) copy(networkReport = networkReport?.merge()) else this }
     }
 
-    /** Asks whether to install the missing Tuya integrations, after checking whether Marketplace or HACS is available. */
-    fun offerInstall(keys: List<String>) {
-        check(keys.isNotEmpty()) { "Nothing to install" }
+    /** Asks whether to install a missing Tuya integration, after checking whether Marketplace or HACS is available. */
+    fun offerInstall(key: String) {
+        check(key in TUYA_INTEGRATION_LABELS) { "Unknown Tuya integration $key" }
         viewModelScope.launch {
             val store = try {
                 withContext(Dispatchers.IO) { homeAssistantClient.integrationStore() }
@@ -2029,7 +2037,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 update { copy(notice = "Could not check Home Assistant for Marketplace or HACS: ${homeAssistantMessage(e, settings)}") }
                 return@launch
             }
-            update { copy(installOffer = InstallOffer(keys, store), installError = null, installProgress = null) }
+            update { copy(installOffer = InstallOffer(key, store), installError = null, installProgress = null) }
         }
     }
 
@@ -2043,21 +2051,26 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         val offer = checkNotNull(current.installOffer) { "No install offer" }
         val store = checkNotNull(offer.store) { "Neither Marketplace nor HACS is installed" }
         check(current.mutation == null) { "Install started while a change is running" }
-        val names = offer.keys.joinToString(" and ") { checkNotNull(TUYA_INTEGRATION_LABELS[it]) { "No label for $it" } }
-        update { copy(installProgress = "Installing $names through ${store.label}…", installError = null) }
+        val name = checkNotNull(TUYA_INTEGRATION_LABELS[offer.key]) { "No label for ${offer.key}" }
+        update { copy(installProgress = "Installing $name through ${store.label}…", installError = null) }
         viewModelScope.launch {
             try {
-                val needsRestart = withContext(Dispatchers.IO) { homeAssistantClient.installIntegrations(store, offer.keys) }
+                val needsRestart = withContext(Dispatchers.IO) { homeAssistantClient.installIntegrations(store, listOf(offer.key)) }
                 if (needsRestart) {
                     update { copy(installProgress = "Restarting Home Assistant. This takes a minute or two…") }
-                    withContext(Dispatchers.IO) { homeAssistantClient.restartAndAwait(offer.keys.toSet()) }
+                    withContext(Dispatchers.IO) { homeAssistantClient.restartAndAwait(setOf(offer.key)) }
                 }
             } catch (e: HomeAssistantException) {
-                update { copy(installProgress = null, installError = e.publicMessage) }
+                update {
+                    copy(
+                        installProgress = null,
+                        installError = "${e.publicMessage} Install $name manually from ${store.label} in Home Assistant, then rescan this device."
+                    )
+                }
                 return@launch
             }
-            update { copy(installOffer = null, installProgress = null, notice = "$names installed in Home Assistant.") }
-            // The open device's catalog was built without them; a new scan offers them and asks Tuya Local for a profile.
+            update { copy(installOffer = null, installProgress = null, notice = "$name installed in Home Assistant.") }
+            // The open device's catalog was built without it; a new scan offers it and asks Tuya Local for a profile.
             if (current.deviceScreenOpen && current.scanStatus == ScanStatus.IDLE) rescanNetwork()
         }
     }
