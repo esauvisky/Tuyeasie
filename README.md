@@ -1,3 +1,11 @@
+
+
+https://github.com/user-attachments/assets/5b8c5b6d-fb3d-4311-a162-6141abe97b28
+
+
+
+https://github.com/user-attachments/assets/8f3c6d8b-b455-4325-b91d-92f2a32dade3
+
 # Tuyeasie
 
 Tuya will sell you a smart plug, then ask for a developer account, a cloud project and an expiring API trial before it admits the thing has a local key. Tuyeasie skips that part.
