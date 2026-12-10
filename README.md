@@ -2,9 +2,9 @@
 
 Tuya will sell you a smart plug, then ask for a developer account, a cloud project and an expiring API trial before it admits the thing has a local key. Tuyeasie skips that part.
 
-When enough people started using it, Tuya even banned our account-creation API endpoints to keep the lock-in going. So we reverse-engineered Smart Life a second time, switched to the same guest flow their own app uses, and added a built-in updater in case they get creative again.
+When enough people started using it, Tuya even banned our account-creation API endpoints to keep the lock-in going. So we reverse-engineered the official Tuya app a second time, switched to the same guest flow their own app uses, and added a built-in updater in case they get creative again.
 
-Tuyeasie is an Android app that pairs a Tuya device from your phone and adds it to Home Assistant with local control. No Smart Life app, no IoT portal, no `tinytuya wizard`.
+Tuyeasie is an Android app that pairs a Tuya device from your phone and adds it to Home Assistant with local control. No official Tuya app, no IoT portal, no `tinytuya wizard`.
 
 ### Demo video
 
@@ -44,10 +44,10 @@ These can be combined: use Tuya Local for controls and ONVIF or Generic Camera f
 
 ## How it works (for nerds)
 
-Tuya firmware requires a one-time cloud handshake during pairing to generate each device's local key. Instead of sending you through Tuya's developer portal and expiring IoT trial, Tuyeasie uses Tuya's consumer Android SDK (the same one Smart Life uses) with a background guest session to pair the device and read its `devId`, `localKey`, `productId`, and DP schema once.
+Tuya firmware requires a one-time cloud handshake during pairing to generate each device's local key. Instead of sending you through Tuya's developer portal and expiring IoT trial, Tuyeasie uses Tuya's consumer Android SDK (the same one the Tuya Smart app uses) with a background guest session to pair the device and read its `devId`, `localKey`, `productId`, and DP schema once.
 
 - **100% local after setup:** Once Tuyeasie hands the credentials to Home Assistant (Tuya Local, Local Tuya, ONVIF, or Generic Camera), all control runs over your LAN. Tuyeasie is not in the loop afterwards, and you can block the device from the internet on your router/VLAN.
-- **If Tuya breaks the API again:** Already-paired Home Assistant devices keep working locally without interruption because HA already has their local keys. Only pairing *new* devices (or cloud actions inside Tuyeasie like renaming or unpairing) touches Tuya's servers, and Tuyeasie uses the same guest flow Smart Life relies on for its "Try Now" mode.
+- **If Tuya breaks the API again:** Already-paired Home Assistant devices keep working locally without interruption because HA already has their local keys. Only pairing *new* devices (or cloud actions inside Tuyeasie like renaming or unpairing) touches Tuya's servers, and Tuyeasie uses the same guest flow Tuya's own app relies on for its "Try Now" mode.
 - **Local storage & strong-bind detection:** Sessions and credentials stay in Android `EncryptedSharedPreferences`. Devices that Tuya forces onto a registered email account (cameras, locks) are detected automatically during pairing.
 - **Real LAN protocol version & discovery:** Tuya's cloud only reports the *cloud* protocol version (`2.2`/`2.3`), not the LAN version. Tuyeasie listens on UDP `6666`/`6667` and actively probes UDP `7000` (for silent protocol 3.5 devices) to read the actual LAN version (`3.3`/`3.4`/`3.5`), IP, product key, and UUID. It never sends `auto` to Tuya Local (which can hang for minutes on 3.5 devices), instead trying explicit versions sequentially so single-connection Tuya devices are never contended.
 - **Camera DP & ONVIF probing:** Resolves camera DP IDs dynamically by schema code before enabling ONVIF, repairs malformed ONVIF XML from budget camera firmware during probing, and verifies main/substream RTSP feeds before registering them.
@@ -57,7 +57,8 @@ Tuya firmware requires a one-time cloud handshake during pairing to generate eac
 ## Limitations
 
 - Android only.
-- The device must be put into pairing mode. If it is already paired in Smart Life, remove it there first (or alternatively connect your Tuya account within Tuyeasie's settings).
+- The device must be put into pairing mode. If it is already paired in another app (like Smart Life), remove it there first.
+- Existing-account sign-in only works with Tuya Smart (`com.tuya.smart`) accounts; Smart Life (`com.tuya.smartlife`) uses a separate account database. Any Tuya/Smart Life hardware still pairs directly in Tuyeasie once put into pairing mode.
 - The phone must be near the device while pairing.
 - Some camera firmware returns malformed ONVIF XML. The app repairs it for its own probing, but Home Assistant's ONVIF integration may still time out on it. Use Generic Camera for those cameras.
 

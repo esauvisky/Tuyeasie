@@ -173,7 +173,7 @@ private fun SetupFlow(state: OnboardingUiState, viewModel: OnboardingViewModel, 
             var showPassword by rememberSaveable { mutableStateOf(false) }
             val emailValid = state.setupTuyaEmail.trim().contains("@")
             HaCard(title = "Sign in to Tuya") {
-                CardText("Tuyeasie will import any devices already paired to your Tuya account.")
+                CardText("Tuyeasie will import any devices already paired to your Tuya Smart account. Smart Life accounts use a separate database and cannot be used to sign in here.")
                 CardText("If you plan to use cameras or smart locks, Tuya requires a registered account rather than a temporary one.")
                 Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -241,7 +241,7 @@ private fun SetupFlow(state: OnboardingUiState, viewModel: OnboardingViewModel, 
             title = { Text("Do you already have a Tuya account?") },
             text = {
                 Text(
-                    "If you already use Tuya or Smart Life, signing in imports your existing devices. Otherwise Tuyeasie will create a temporary account automatically.",
+                    "If you already use the Tuya Smart app, signing in imports your existing devices (Smart Life accounts use a separate database and aren't supported). Otherwise Tuyeasie will create a temporary account automatically.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -592,9 +592,9 @@ fun AccountUpgradeDialog(state: OnboardingUiState, viewModel: OnboardingViewMode
         state.upgradeForStrongBindDevice ->
             "Cameras and smart locks require a registered Tuya account. Creating a new account upgrades your temporary account and keeps your devices; signing in to an existing account moves your devices over when in the same data center."
         state.upgradeHasGuest ->
-            "Upgrade your temporary account to a permanent one, or sign in to an existing Tuya account. Devices in the same data center move over automatically."
+            "Upgrade your temporary account to a permanent one, or sign in to an existing Tuya Smart account (Smart Life accounts are separate). Devices in the same data center move over automatically."
         else ->
-            "Tuyeasie will import any devices already paired to your account."
+            "Tuyeasie will import any devices already paired to your Tuya Smart account (Smart Life accounts are separate)."
     }
     val confirmLabel = when {
         state.upgradeForStrongBindDevice -> "Continue and pair"
