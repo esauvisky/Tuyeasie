@@ -57,10 +57,9 @@ Tuya firmware requires a one-time cloud handshake during pairing to generate eac
 ## Limitations
 
 - Android only.
-- The device must be in pairing mode. If it is already in Smart Life, remove it there first.
+- The device must be put into pairing mode. If it is already paired in Smart Life, remove it there first (or alternatively connect your Tuya account within Tuyeasie's settings).
 - The phone must be near the device while pairing.
 - Some camera firmware returns malformed ONVIF XML. The app repairs it for its own probing, but Home Assistant's ONVIF integration may still time out on it. Use Generic Camera for those cameras.
-- The app includes a Tuya App SDK key, which Tuya's SDK requires.
 
 ## License
 
