@@ -31,6 +31,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -261,6 +262,9 @@ private fun NearbyCard(state: OnboardingUiState, viewModel: OnboardingViewModel,
             InlineError(error)
             if (!state.activationReady && state.hotspotStatus == HotspotStatus.ERROR) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
+                    if (state.guestSessionExpired) {
+                        CardAction("New temporary account", viewModel::resetTemporaryAccount)
+                    }
                     CardAction("Retry setup", viewModel::prepareActivation)
                 }
             }
@@ -373,8 +377,10 @@ fun DeviceNameDialog(suggested: String, taken: Collection<String>, saving: Boole
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    val busy = state.preparingCameraAccount
+    val busy = state.preparingCameraAccount || state.sendingCameraCode
     var showPassword by rememberSaveable { mutableStateOf(true) }
+    val emailValid = state.cameraEmail.trim().contains("@")
+    val registering = state.cameraAuth == AccountAuth.REGISTER
     AlertDialog(
         onDismissRequest = { if (!busy) viewModel.dismissCameraAccount() },
         title = { Text("Camera account") },
@@ -424,10 +430,47 @@ private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingV
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (busy) {
+                if (registering) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = state.cameraVerificationCode,
+                            onValueChange = viewModel::updateCameraVerificationCode,
+                            label = { Text("Email code") },
+                            singleLine = true,
+                            enabled = !state.preparingCameraAccount,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = viewModel::sendCameraVerificationCode,
+                            enabled = !busy && emailValid
+                        ) {
+                            Text(
+                                when {
+                                    state.sendingCameraCode -> "Sending…"
+                                    state.cameraCodeSent -> "Resend"
+                                    else -> "Send code"
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (state.cameraCodeSent) {
+                        Text(
+                            "Verification code sent to ${state.cameraEmail.trim()}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (state.preparingCameraAccount) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text(if (state.cameraAuth == AccountAuth.REGISTER) "Creating the account…" else "Signing in…")
+                        Text(if (registering) "Creating the account…" else "Signing in…")
                     }
                 }
                 state.cameraAccountError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
@@ -436,7 +479,8 @@ private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingV
         confirmButton = {
             TextButton(
                 onClick = viewModel::confirmCameraAccount,
-                enabled = !busy && state.cameraEmail.trim().contains("@") && state.cameraPassword.isNotBlank()
+                enabled = !busy && emailValid && state.cameraPassword.isNotBlank() &&
+                    (!registering || state.cameraVerificationCode.trim().isNotEmpty())
             ) { Text("Save and pair") }
         },
         dismissButton = { TextButton(onClick = viewModel::dismissCameraAccount, enabled = !busy) { Text("Cancel") } }

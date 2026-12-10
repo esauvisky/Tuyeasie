@@ -3,7 +3,6 @@ package com.emi.tuyeasie.data
 import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import java.security.SecureRandom
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -103,26 +102,18 @@ class SecureSettingsStore(context: Context) {
         check(committed) { "Unable to persist encrypted settings" }
     }
 
-    fun loadOrCreateTuyaAccount(): TuyaAccount {
-        loadExistingTuyaAccount()?.let { return it }
-        val account = TuyaAccount("tuyeasie${randomHex(12)}", randomHex(16), NEW_ACCOUNT_COUNTRY_CODE)
-        val committed = preferences.edit()
-            .putString(KEY_TUYA_UID, account.uid)
-            .putString(KEY_TUYA_PASSWORD, account.password)
-            .putString(KEY_TUYA_COUNTRY_CODE, account.countryCode)
-            .commit()
-        check(committed) { "Unable to persist Tuya account" }
-        return account
-    }
+    // The guest account's SDK User JSON, which loginSuccess() restores without a cloud login.
+    // Null for legacy temporary accounts saved with a uid/password before guest accounts were used.
+    fun loadTuyaUserJson(): String? = preferences.getString(KEY_TUYA_USER, null)
 
-    fun saveGeneratedTuyaAccount(account: TuyaAccount) {
-        val committed = preferences.edit()
+    fun saveGeneratedTuyaAccount(account: TuyaAccount, userJson: String? = null) {
+        val editor = preferences.edit()
             .putString(KEY_TUYA_UID, account.uid)
             .putString(KEY_TUYA_PASSWORD, account.password)
             .putString(KEY_TUYA_COUNTRY_CODE, account.countryCode)
             .remove(KEY_TUYA_REGION_GUESSED)
-            .commit()
-        check(committed) { "Unable to persist Tuya account" }
+        if (userJson != null) editor.putString(KEY_TUYA_USER, userJson) else editor.remove(KEY_TUYA_USER)
+        check(editor.commit()) { "Unable to persist Tuya account" }
     }
 
     fun loadCameraAccount(): TuyaAccount? {
@@ -192,17 +183,20 @@ class SecureSettingsStore(context: Context) {
         check(editor.commit()) { "Unable to persist Tuya account country codes" }
     }
 
-    fun deleteGeneratedTuyaAccount() {
+    fun deleteGeneratedTuyaAccount(expectedUid: String? = null) {
         val uid = preferences.getString(KEY_TUYA_UID, null)
+        if (expectedUid != null && uid != expectedUid) return
         val editor = preferences.edit().remove(KEY_TUYA_UID).remove(KEY_TUYA_PASSWORD).remove(KEY_TUYA_COUNTRY_CODE)
+            .remove(KEY_TUYA_USER)
             .remove(KEY_TUYA_REGION_GUESSED)
         if (uid != null) editor.remove(KEY_CACHED_DEVICES_PREFIX + uid).remove(KEY_DATA_CENTER_PREFIX + uid)
         val committed = editor.commit()
         check(committed) { "Unable to delete Tuya account" }
     }
 
-    fun deleteCameraAccount() {
+    fun deleteCameraAccount(expectedUid: String? = null) {
         val uid = preferences.getString(KEY_CAMERA_EMAIL, null)
+        if (expectedUid != null && uid != expectedUid) return
         val editor = preferences.edit()
             .remove(KEY_CAMERA_EMAIL)
             .remove(KEY_CAMERA_PASSWORD)
@@ -602,9 +596,6 @@ class SecureSettingsStore(context: Context) {
 
     private fun onvifKey(deviceId: String, field: String) = "${ONVIF_PREFIX}${deviceId}_$field"
 
-    private fun randomHex(bytes: Int): String =
-        ByteArray(bytes).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
-
     private fun sanitizeError(error: String?, device: ActivatedDevice): String? {
         if (error == null) return null
         val settings = loadSettings()
@@ -637,6 +628,7 @@ class SecureSettingsStore(context: Context) {
         const val KEY_TUYA_UID = "tuya_uid"
         const val KEY_TUYA_PASSWORD = "tuya_password"
         const val KEY_TUYA_COUNTRY_CODE = "tuya_country_code"
+        const val KEY_TUYA_USER = "tuya_user_json"
         const val KEY_CAMERA_EMAIL = "camera_account_email"
         const val KEY_CAMERA_PASSWORD = "camera_account_password"
         const val KEY_CAMERA_COUNTRY_CODE = "camera_account_country_code"
