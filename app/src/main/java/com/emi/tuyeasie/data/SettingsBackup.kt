@@ -53,8 +53,10 @@ class SettingsBackup(private val store: SecureSettingsStore) {
             .put("createdAt", Instant.now().toString())
             .put("encryption", encryption)
             .put("accounts", JSONArray(accounts.map { account ->
+                val userJson = if (account.kind == TuyaAccountKind.TEMPORARY) store.loadTuyaUserJson()?.let(::seal) else null
                 JSONObject().put("kind", account.kind.name).put("username", account.account.uid)
                     .put("password", seal(account.account.password)).put("countryCode", account.account.countryCode)
+                    .put("userJson", userJson ?: JSONObject.NULL)
             }))
             .put("settings", JSONObject().put("hassUrl", settings.hassUrl)
                 .put("adminToken", seal(settings.adminToken)).put("countryCode", settings.countryCode)
@@ -111,8 +113,14 @@ class SettingsBackup(private val store: SecureSettingsStore) {
             // which is what settings.countryCode recorded.
             val legacyFormat = root.getInt("version") == LEGACY_VERSION
             val accounts = root.getJSONArray("accounts").objects().map {
+                val kind = TuyaAccountKind.valueOf(it.getString("kind"))
                 val countryCode = if (legacyFormat) settings.countryCode else it.getString("countryCode")
-                TuyaAccountKind.valueOf(it.getString("kind")) to TuyaAccount(it.getString("username"), open(it.getJSONObject("password")), countryCode)
+                val account = TuyaAccount(it.getString("username"), open(it.getJSONObject("password")), countryCode)
+                val userJson = if (it.has("userJson") && !it.isNull("userJson")) open(it.getJSONObject("userJson")) else null
+                if (kind == TuyaAccountKind.TEMPORARY && account.password.isEmpty() && userJson == null) {
+                    throw SettingsFileException("The settings file has no Tuya session for the temporary account.")
+                }
+                Triple(kind, account, userJson)
             }
             val devices = root.getJSONArray("devices").objects().map { device ->
                 val capabilities = if (device.isNull("capabilities")) null else device.getJSONObject("capabilities").let { caps ->
@@ -151,9 +159,9 @@ class SettingsBackup(private val store: SecureSettingsStore) {
             }
             return@read {
                 store.saveSettings(settings)
-                accounts.forEach { (kind, account) ->
+                accounts.forEach { (kind, account, userJson) ->
                     when (kind) {
-                        TuyaAccountKind.TEMPORARY -> store.saveGeneratedTuyaAccount(account)
+                        TuyaAccountKind.TEMPORARY -> store.saveGeneratedTuyaAccount(account, userJson)
                         TuyaAccountKind.USER -> store.saveCameraAccount(account)
                     }
                     if (legacyFormat) store.markRegionGuessed(kind)
@@ -172,7 +180,7 @@ class SettingsBackup(private val store: SecureSettingsStore) {
         val root = JSONObject(json)
         if (root.optString("format") != FORMAT) throw SettingsFileException("This is not a Tuyeasie settings file.")
         val version = root.getInt("version")
-        if (version != VERSION && version != LEGACY_VERSION) {
+        if (version !in LEGACY_VERSION..VERSION) {
             throw SettingsFileException("This file is in format $version, and this version of Tuyeasie reads format $VERSION. Export it again with the same version.")
         }
         return root
@@ -193,7 +201,7 @@ class SettingsBackup(private val store: SecureSettingsStore) {
 
     private companion object {
         const val FORMAT = "tuyeasie-backup"
-        const val VERSION = 4
+        const val VERSION = 5
         const val LEGACY_VERSION = 3
         const val CIPHER = "AES/GCM/NoPadding"
         const val KDF = "PBKDF2WithHmacSHA256"
