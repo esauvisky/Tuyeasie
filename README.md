@@ -6,13 +6,13 @@ When enough people started using it, Tuya even banned our account-creation API e
 
 Tuyeasie is an Android app that pairs a Tuya device from your phone and adds it to Home Assistant with local control. No Smart Life app, no IoT portal, no `tinytuya wizard`.
 
-<!-- DEMO VIDEO: upload /tmp/arec-07:33:55-demo.mp4 to GitHub and paste the asset URL here -->
-**Demo video:** `<paste demo video URL>`
+### Demo video
 
-## Quick start
+https://github.com/user-attachments/assets/8f3c6d8b-b455-4325-b91d-92f2a32dade3
 
-<!-- ONE-MINUTE SETUP VIDEO: upload /tmp/arec-07:32:13-one-minute-setup.mp4 to GitHub and paste the asset URL here -->
-**1-minute setup video:** `<paste one-minute setup video URL>`
+## Quick start (1-minute setup)
+
+https://github.com/user-attachments/assets/5b8c5b6d-fb3d-4311-a162-6141abe97b28
 
 1. Install the APK from [GitHub Releases](https://github.com/esauvisky/Tuyeasie/releases/latest).
 2. Finish the 3-step setup: pick the 2.4 GHz Wi-Fi your devices should join, optionally connect Home Assistant (the app searches your LAN and **Create a token** opens the admin token page; skip it if you only want local keys), and either start with a temporary guest session or sign in with an existing Tuya account.
