@@ -317,9 +317,11 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             override fun onActivated(device: DeviceBean) {
                 hotspotRepository.disconnect()
                 update { copy(activationReady = false) }
+                val deviceId = checkNotNull(device.devId) { "Activated Tuya device has no devId" }
+                val localKey = checkNotNull(device.localKey) { "Activated Tuya device $deviceId has no localKey" }
                 val activated = ActivatedDevice(
-                    deviceId = device.devId,
-                    localKey = device.localKey,
+                    deviceId = deviceId,
+                    localKey = localKey,
                     name = device.name.orEmpty(),
                     productId = device.productId.orEmpty(),
                     // DeviceBean leaves `category` empty for cameras; `deviceCategory` carries the code (e.g. "sp").
@@ -2404,7 +2406,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             awaitDataPointResult("Read data points", sdk) { callback -> sdk.getDpList(ids, callback) }
             val values = checkNotNull(com.thingclips.smart.home.sdk.ThingHomeSdk.getDataInstance().getDeviceBean(device.deviceId)) {
                 "Tuya SDK has no device bean for ${device.deviceId}"
-            }.dps
+            }.dps.orEmpty()
             // DPs the device has never reported are absent from the bean.
             ids.associateWith { id -> values[id] }
         }

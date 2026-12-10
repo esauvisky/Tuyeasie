@@ -60,14 +60,19 @@ fun deviceCapabilities(bean: com.thingclips.smart.sdk.bean.DeviceBean): DeviceCa
     }
     return DeviceCapabilities(
         dataPoints = schema.values.map {
+            val id = checkNotNull(it.id) { "DP schema on ${bean.devId} has no id" }
+            val code = checkNotNull(it.code) { "DP schema $id on ${bean.devId} has no code" }
+            val mode = checkNotNull(it.mode) { "DP schema $id ($code) on ${bean.devId} has no mode" }
+            val type = checkNotNull(it.type) { "DP schema $id ($code) on ${bean.devId} has no type" }
             TuyaDataPointSchema(
-                id = it.id,
-                code = it.code,
-                name = it.name,
-                mode = it.mode,
-                type = it.type,
-                propertyJson = it.property,
-                schemaType = it.schemaType
+                id = id,
+                code = code,
+                // Tuya omits name, property, and schemaType on some DPs (e.g. raw/file DPs).
+                name = it.name.orEmpty(),
+                mode = mode,
+                type = type,
+                propertyJson = it.property.orEmpty(),
+                schemaType = it.schemaType.orEmpty()
             )
         },
         mac = bean.mac,
@@ -219,8 +224,9 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                 REGISTER_CODE_TYPE,
                 object : IResultCallback {
                     override fun onSuccess() = cont.resume(Unit)
-                    override fun onError(code: String, error: String) =
-                        cont.resumeWithException(TuyaSdkException("Verification code", code, error))
+                    // Tuya SDK callbacks can report a failure with a null error message.
+                    override fun onError(code: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Verification code", code, error.orEmpty()))
                 }
             )
         }
@@ -240,8 +246,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                 password,
                 object : IBooleanCallback {
                     override fun onSuccess() = cont.resume(Unit)
-                    override fun onError(errCode: String, error: String) =
-                        cont.resumeWithException(TuyaSdkException("Account upgrade", errCode, error))
+                    override fun onError(errCode: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Account upgrade", errCode, error.orEmpty()))
                 }
             )
         }
@@ -262,8 +268,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
     // carries a domain only sometimes (the SDK itself copies it only when present), so its absence records nothing.
     fun recordDataCenter(account: TuyaAccount) {
         val user = checkNotNull(ThingHomeSdk.getUserInstance().user) { "No signed-in Tuya user after signing in" }
-        val domain = user.domain ?: return
-        store.saveDataCenter(account.uid, domain.regionCode)
+        val regionCode = user.domain?.regionCode ?: return
+        store.saveDataCenter(account.uid, regionCode)
     }
 
     fun forgetAccount(saved: SavedTuyaAccount) {
@@ -277,18 +283,20 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         signIn(account, forceRefresh)
         return homes().flatMap { home ->
             homeDetail(home.homeId).deviceList.orEmpty().map {
-                val deviceId: String = it.devId
-                val name: String = it.name
-                val productId: String = it.productId
+                val deviceId = checkNotNull(it.devId) { "Device in home ${home.homeId} has no devId" }
+                val localKey = checkNotNull(it.localKey) { "Device $deviceId has no localKey" }
+                // Device/home names and productId are optional in Tuya cloud responses.
+                val name = it.name.orEmpty()
+                val productId = it.productId.orEmpty()
                 TuyaManagedDevice(
                     deviceId = deviceId,
                     name = name,
                     productId = productId,
-                    homeName = home.name,
+                    homeName = home.name.orEmpty(),
                     capabilities = deviceCapabilities(it),
                     activated = ActivatedDevice(
                         deviceId = deviceId,
-                        localKey = it.localKey,
+                        localKey = localKey,
                         name = name,
                         productId = productId,
                         // Home-list beans leave `category` empty; `deviceCategory` carries the code (e.g. "sp").
@@ -306,8 +314,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
             suspendCancellableCoroutine { cont ->
                 ThingHomeSdk.newDeviceInstance(deviceId).removeDevice(object : IResultCallback {
                     override fun onSuccess() = cont.resume(Unit)
-                    override fun onError(code: String, error: String) =
-                        cont.resumeWithException(TuyaSdkException("Remove device", code, error))
+                    override fun onError(code: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Remove device", code, error.orEmpty()))
                 })
             }
         }
@@ -318,8 +326,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
             suspendCancellableCoroutine { cont ->
                 ThingHomeSdk.newDeviceInstance(deviceId).renameDevice(name, object : IResultCallback {
                     override fun onSuccess() = cont.resume(Unit)
-                    override fun onError(code: String, error: String) =
-                        cont.resumeWithException(TuyaSdkException("Rename device", code, error))
+                    override fun onError(code: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Rename device", code, error.orEmpty()))
                 })
             }
         }
@@ -389,8 +397,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                             lastSignedInTuyaUid = email
                             cont.resume(user)
                         }
-                        override fun onError(code: String, error: String) =
-                            cont.resumeWithException(TuyaSdkException("Tuya account sign-in", code, error))
+                        override fun onError(code: String, error: String?) =
+                            cont.resumeWithException(TuyaSdkException("Tuya account sign-in", code, error.orEmpty()))
                     }
                 )
             }
@@ -399,9 +407,10 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
     private suspend fun homes(): List<HomeBean> = withContext(NonCancellable) {
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getHomeManagerInstance().queryHomeList(object : IThingGetHomeListCallback {
-                override fun onSuccess(homes: List<HomeBean>) = cont.resume(homes)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Home query", code, error))
+                // SDK list callbacks may pass null for an empty list.
+                override fun onSuccess(homes: List<HomeBean>?) = cont.resume(homes.orEmpty())
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Home query", code, error.orEmpty()))
             })
         }
     }
@@ -410,8 +419,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.newHomeInstance(homeId).getHomeDetail(object : IThingHomeResultCallback {
                 override fun onSuccess(home: HomeBean) = cont.resume(home)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Home detail", code, error))
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Home detail", code, error.orEmpty()))
             })
         }
     }
@@ -421,8 +430,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
             ThingHomeSdk.getMemberInstance().getInvitationMessage(homeId, object : IThingDataCallback<InviteMessageBean> {
                 override fun onSuccess(result: InviteMessageBean) =
                     cont.resume(checkNotNull(result.invitationCode) { "Home invitation has no code" })
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Create home invite", code, error))
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Create home invite", code, error.orEmpty()))
             })
         }
     }
@@ -431,8 +440,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getHomeManagerInstance().joinHomeByInviteCode(code, object : IResultCallback {
                 override fun onSuccess() = cont.resume(Unit)
-                override fun onError(errCode: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Join temporary home", errCode, error))
+                override fun onError(errCode: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Join temporary home", errCode, error.orEmpty()))
             })
         }
     }
@@ -440,9 +449,10 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
     private suspend fun queryMemberList(homeId: Long): List<MemberBean> = withContext(NonCancellable) {
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getMemberInstance().queryMemberList(homeId, object : IThingGetMemberListCallback {
-                override fun onSuccess(members: List<MemberBean>) = cont.resume(members)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Home members", code, error))
+                // SDK list callbacks may pass null for an empty list.
+                override fun onSuccess(members: List<MemberBean>?) = cont.resume(members.orEmpty())
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Home members", code, error.orEmpty()))
             })
         }
     }
@@ -451,8 +461,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getMemberInstance().transferOwner(homeId, memberId, object : IResultCallback {
                 override fun onSuccess() = cont.resume(Unit)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Transfer home ownership", code, error))
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Transfer home ownership", code, error.orEmpty()))
             })
         }
     }
@@ -461,8 +471,8 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getMemberInstance().removeMember(memberId, object : IResultCallback {
                 override fun onSuccess() = cont.resume(Unit)
-                override fun onError(code: String, error: String) =
-                    cont.resumeWithException(TuyaSdkException("Leave temporary home", code, error))
+                override fun onError(code: String, error: String?) =
+                    cont.resumeWithException(TuyaSdkException("Leave temporary home", code, error.orEmpty()))
             })
         }
     }

@@ -97,8 +97,9 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                     queryHomes(generation)
                 }
 
-                override fun onError(code: String, error: String) = onCurrent(generation) {
-                    failure("Tuya account registration", code, error)
+                // Tuya SDK callbacks can report a failure with a null error message.
+                override fun onError(code: String, error: String?) = onCurrent(generation) {
+                    failure("Tuya account registration", code, error.orEmpty())
                 }
             })
             return
@@ -131,8 +132,8 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                 queryHomes(generation)
             }
 
-            override fun onError(code: String, error: String) = onCurrent(generation) {
-                failure("Tuya account sign-in", code, error)
+            override fun onError(code: String, error: String?) = onCurrent(generation) {
+                failure("Tuya account sign-in", code, error.orEmpty())
             }
         })
     }
@@ -161,8 +162,8 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                     listener?.onActivated(device)
                 }
 
-                override fun onError(code: String, error: String) = onCurrent(generation) {
-                    failure("Tuya AP activation", code, error)
+                override fun onError(code: String, error: String?) = onCurrent(generation) {
+                    failure("Tuya AP activation", code, error.orEmpty())
                 }
             })
         val createdActivator = checkNotNull(
@@ -202,8 +203,8 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                 listener?.onActivated(device)
             }
 
-            override fun onFailure(code: Int, error: String, handle: Any?) = onCurrent(generation) {
-                failure("Tuya Bluetooth activation", code.toString(), error)
+            override fun onFailure(code: Int, error: String?, handle: Any?) = onCurrent(generation) {
+                failure("Tuya Bluetooth activation", code.toString(), error.orEmpty())
             }
         })
     }
@@ -229,16 +230,18 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
     private fun queryHomes(generation: Int) {
         progress(generation, "Signed in. Finding a Tuya home…")
         ThingHomeSdk.getHomeManagerInstance().queryHomeList(object : IThingGetHomeListCallback {
-            override fun onSuccess(homes: List<HomeBean>) = onCurrent(generation) {
-                if (homes.isEmpty()) {
+            // SDK list callbacks may pass null for an empty list.
+            override fun onSuccess(homes: List<HomeBean>?) = onCurrent(generation) {
+                val list = homes.orEmpty()
+                if (list.isEmpty()) {
                     createHome(generation)
                 } else {
-                    requestActivationToken(generation, homes.first().homeId)
+                    requestActivationToken(generation, list.first().homeId)
                 }
             }
 
-            override fun onError(code: String, error: String) = onCurrent(generation) {
-                failure("Home query", code, error)
+            override fun onError(code: String, error: String?) = onCurrent(generation) {
+                failure("Home query", code, error.orEmpty())
             }
         })
     }
@@ -256,8 +259,8 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                     requestActivationToken(generation, home.homeId)
                 }
 
-                override fun onError(code: String, error: String) = onCurrent(generation) {
-                    failure("Home creation", code, error)
+                override fun onError(code: String, error: String?) = onCurrent(generation) {
+                    failure("Home creation", code, error.orEmpty())
                 }
             }
         )
@@ -276,8 +279,8 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
                     listener?.onReady(readyAccount)
                 }
 
-                override fun onFailure(code: String, error: String) = onCurrent(generation) {
-                    failure("Activation token request", code, error)
+                override fun onFailure(code: String, error: String?) = onCurrent(generation) {
+                    failure("Activation token request", code, error.orEmpty())
                 }
             }
         )

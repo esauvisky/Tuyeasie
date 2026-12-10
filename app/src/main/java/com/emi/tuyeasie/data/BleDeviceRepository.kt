@@ -57,8 +57,10 @@ class BleDeviceRepository {
             mainHandler.post {
                 // Only Wi-Fi + BLE combo devices end up on the LAN where tuya-local can reach them.
                 if (!closed && scanGeneration == generation && bean.configType == CONFIG_TYPE_WIFI_COMBO) {
-                    listener?.onDeviceFound(TuyaBleDevice(bean.uuid, bean.productId, bean.rssi, bean))
-                    if (lookedUp.add(bean.uuid)) lookUpProduct(scanGeneration, bean)
+                    val uuid = checkNotNull(bean.uuid) { "BLE scan result has no uuid (mac=${bean.mac})" }
+                    val productId = checkNotNull(bean.productId) { "BLE scan result $uuid has no productId" }
+                    listener?.onDeviceFound(TuyaBleDevice(uuid, productId, bean.rssi, bean))
+                    if (lookedUp.add(uuid)) lookUpProduct(scanGeneration, bean)
                 }
             }
         }
@@ -81,15 +83,18 @@ class BleDeviceRepository {
                 override fun onSuccess(info: ConfigProductInfoBean) {
                     mainHandler.post {
                         if (!closed && scanGeneration == generation) {
-                            listener?.onProductInfo(bean.uuid, info.name, info.bindLevel)
+                            // Tuya cloud omits name for some products (unregistered or unlocalized product IDs).
+                            val name = info.name?.takeIf { it.isNotBlank() } ?: "Tuya device (${bean.productId})"
+                            listener?.onProductInfo(bean.uuid, name, info.bindLevel)
                         }
                     }
                 }
 
-                override fun onError(code: String, message: String) {
+                // Tuya SDK callbacks can report a failure with a null error message.
+                override fun onError(code: String, message: String?) {
                     mainHandler.post {
                         if (!closed && scanGeneration == generation) {
-                            listener?.onProductInfoFailed(bean.uuid, code, message)
+                            listener?.onProductInfoFailed(bean.uuid, code, message.orEmpty())
                         }
                     }
                 }

@@ -297,7 +297,8 @@ class CameraOnvifRepository(private val context: Context) {
 
     private suspend fun readDp(camera: Camera, stage: String, dp: String): String {
         awaitCallback(camera, stage) { callback -> camera.sdk.getDpList(listOf(dp), callback) }
-        return deviceBean(camera).dps[dp]?.toString()
+        // DeviceBean.dps can be null before the device has reported any DP.
+        return deviceBean(camera).dps?.get(dp)?.toString()
             ?: throw CameraOnvifException(stage, "camera reported no value for DP $dp")
     }
 
@@ -306,7 +307,8 @@ class CameraOnvifRepository(private val context: Context) {
         withTimeoutOrNull(STATE_TIMEOUT_MS) {
             while (true) {
                 awaitCallback(camera, stage) { callback -> camera.sdk.getDpList(listOf(dp), callback) }
-                last = deviceBean(camera).dps[dp]
+                // DeviceBean.dps can be null before the device has reported any DP.
+                last = deviceBean(camera).dps?.get(dp)
                 Log.d(TAG, "$stage: $dp=$last")
                 if (last == expected) break
                 delay(1000)
