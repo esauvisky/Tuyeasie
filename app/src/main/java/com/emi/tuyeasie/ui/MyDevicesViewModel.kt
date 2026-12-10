@@ -13,6 +13,8 @@ import com.emi.tuyeasie.data.TuyaAccountKind
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.TuyaManagedDevice
 import com.emi.tuyeasie.data.TuyaSdkException
+import com.emi.tuyeasie.data.clearSessionLocally
+import com.emi.tuyeasie.data.isSessionExpiredError
 import com.emi.tuyeasie.data.tuyaSdkLock
 import com.emi.tuyeasie.hass.HomeAssistantClient
 import com.emi.tuyeasie.hass.HomeAssistantException
@@ -36,12 +38,13 @@ data class AccountDevicesState(
     val dataCenter: String? = null,
     val loading: Boolean = false,
     val devices: List<TuyaManagedDevice>? = null,
-    val error: String? = null
+    val error: String? = null,
+    val sessionExpired: Boolean = false
 )
 
 sealed interface MyDevicesConfirmation {
     data class Unpair(val saved: SavedTuyaAccount, val deviceId: String, val name: String, val removeFromHomeAssistant: Boolean = true) : MyDevicesConfirmation
-    data class Forget(val saved: SavedTuyaAccount) : MyDevicesConfirmation
+    data class Forget(val saved: SavedTuyaAccount, val sessionExpired: Boolean = false) : MyDevicesConfirmation
 }
 
 data class MyDevicesUiState(
@@ -134,6 +137,25 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Syncs saved accounts from storage without touching ThingHomeSdk (e.g. after Pair tab resets a guest account). */
+    fun reloadSavedAccounts() {
+        val saved = repository.savedAccounts()
+        val existingByAccount = _uiState.value.accounts.associateBy { it.saved }
+        _uiState.update { state ->
+            state.copy(
+                accounts = saved.map { account ->
+                    existingByAccount[account]?.copy(dataCenter = store.loadDataCenter(account.account.uid))
+                        ?: AccountDevicesState(
+                            account,
+                            store.loadDataCenter(account.account.uid),
+                            loading = false,
+                            devices = store.loadCachedDevices(account.account.uid)
+                        )
+                }
+            )
+        }
+    }
+
     fun refresh() {
         // Don't interrupt an already-running refresh (for example switching to Devices right after app launch).
         if (refreshJob?.isActive == true) return
@@ -209,10 +231,11 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
                 try {
                     repository.listDevices(saved.account)
                 } catch (e: TuyaSdkException) {
-                    // 102 (network error) and 105 (USER_SESSION_INVALID) come from another account having just taken
-                    // over the SDK's single session; a fresh sign-in clears them.
-                    if (e.code != "102" && e.code != "105") throw e
-                    repository.listDevices(saved.account)
+                    // 102 and session-expired errors can come from a stale cached session; re-login once when possible.
+                    val isGuest = saved.kind == TuyaAccountKind.TEMPORARY && store.loadTuyaUserJson() != null
+                    val retryable = e.code == "102" || (!isGuest && isSessionExpiredError(e.code))
+                    if (!retryable) throw e
+                    repository.listDevices(saved.account, forceRefresh = true)
                 }
             }
             withContext(Dispatchers.IO) { store.saveCachedDevices(saved.account.uid, devices) }
@@ -220,12 +243,16 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
         } catch (e: TuyaSdkException) {
             Result.failure(e)
         }
+        val failure = result.exceptionOrNull() as? TuyaSdkException
+        val expired = failure != null && saved.kind == TuyaAccountKind.TEMPORARY &&
+            store.loadTuyaUserJson() != null && isSessionExpiredError(failure.code)
         updateAccount(saved) {
             it.copy(
                 dataCenter = store.loadDataCenter(saved.account.uid),
                 loading = false,
                 devices = result.getOrNull() ?: it.devices,
-                error = result.exceptionOrNull()?.message
+                error = result.exceptionOrNull()?.message,
+                sessionExpired = expired
             )
         }
     }
@@ -276,9 +303,10 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun requestForget(saved: SavedTuyaAccount) {
-        // Forgetting the account would leave its devices paired with no way to manage or unpair them here.
-        check(_uiState.value.accounts.single { it.saved == saved }.devices.isNullOrEmpty()) { "${saved.account.uid} still has devices" }
-        _uiState.update { it.copy(confirmation = MyDevicesConfirmation.Forget(saved)) }
+        val entry = _uiState.value.accounts.single { it.saved == saved }
+        // Forgetting an active account with devices would leave them unmanageable; an expired guest session is already dead.
+        check(entry.devices.isNullOrEmpty() || entry.sessionExpired) { "${saved.account.uid} still has devices" }
+        _uiState.update { it.copy(confirmation = MyDevicesConfirmation.Forget(saved, entry.sessionExpired)) }
     }
 
     fun dismissConfirmation() = _uiState.update { it.copy(confirmation = null) }
@@ -287,8 +315,8 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
         val confirmation = checkNotNull(_uiState.value.confirmation) { "No confirmation pending" }
         _uiState.update { it.copy(confirmation = null) }
         when (confirmation) {
-            is MyDevicesConfirmation.Forget -> {
-                repository.forgetAccount(confirmation.saved)
+            is MyDevicesConfirmation.Forget -> viewModelScope.launch {
+                sdkLock.withLock { repository.forgetAccount(confirmation.saved) }
                 refresh()
             }
             is MyDevicesConfirmation.Unpair -> unpair(confirmation)
@@ -411,6 +439,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { it.copy(importing = false, importError = e.message) }
                 return@launch
             }
+            sdkLock.withLock { clearSessionLocally() }
             _uiState.update { it.copy(importing = false, importJson = null, importPassphrase = "", settingsImported = true) }
             refresh()
             onImported()

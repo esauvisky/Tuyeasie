@@ -131,10 +131,13 @@ fun AccountsCard(viewModel: MyDevicesViewModel) {
             EntityRow(
                 icon = { EntityIcon(Icons.Outlined.AccountCircle, RowTone.NEUTRAL) },
                 title = entry.saved.account.uid,
-                state = if (linked == 0) label
-                else "$label · $linked ${if (linked == 1) "device" else "devices"}, unpair to forget"
+                state = when {
+                    entry.sessionExpired -> "$label · session expired, forget to start a new temporary account"
+                    linked == 0 -> label
+                    else -> "$label · $linked ${if (linked == 1) "device" else "devices"}, unpair to forget"
+                }
             ) {
-                CardAction("Forget", { viewModel.requestForget(entry.saved) }, enabled = !entry.loading && linked == 0)
+                CardAction("Forget", { viewModel.requestForget(entry.saved) }, enabled = !entry.loading && (linked == 0 || entry.sessionExpired))
             }
         }
     }
@@ -217,8 +220,13 @@ private fun ConfirmationDialog(confirmation: MyDevicesConfirmation, onConfirm: (
         )
         is MyDevicesConfirmation.Forget -> Triple(
             "Forget account?",
-            "Only the credentials saved on this phone for ${confirmation.saved.account.uid} are deleted. " +
-                "Its devices stay paired, but you cannot manage them here without the password.",
+            if (confirmation.sessionExpired) {
+                "The temporary Tuya session for ${confirmation.saved.account.uid} expired. " +
+                    "Forgetting it lets Tuyeasie create a new temporary account; devices already in Home Assistant keep working."
+            } else {
+                "Only the credentials saved on this phone for ${confirmation.saved.account.uid} are deleted. " +
+                    "Its devices stay paired, but you cannot manage them here without the password."
+            },
             "Forget"
         )
     }

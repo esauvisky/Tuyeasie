@@ -131,6 +131,7 @@ class MainActivity : ComponentActivity() {
                                     enabled = !state.pairingActive || entry == tab,
                                     onClick = {
                                         if (entry == Tab.DEVICES && tab != Tab.DEVICES) myDevicesViewModel.refresh()
+                                        if (entry == Tab.SETTINGS && tab != Tab.SETTINGS) myDevicesViewModel.reloadSavedAccounts()
                                         if (entry == Tab.PAIR && tab != Tab.PAIR) viewModel.ensurePairingSession()
                                         tab = entry
                                     },
@@ -158,7 +159,7 @@ class MainActivity : ComponentActivity() {
                     DeviceScreen(
                         state,
                         viewModel,
-                        onOpenSettings = { viewModel.closeDeviceScreen(); tab = Tab.SETTINGS },
+                        onOpenSettings = { viewModel.closeDeviceScreen(); myDevicesViewModel.reloadSavedAccounts(); tab = Tab.SETTINGS },
                         onRename = { name, entityIds -> viewModel.renameDevice(name, entityIds, myDevicesViewModel::refresh) },
                         onUnpair = { unpairFromHomeAssistant = true; pendingUnpair = true }
                     )
