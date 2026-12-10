@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.emi.tuyeasie.data.SavedTuyaAccount
 import com.emi.tuyeasie.data.TuyaManagedDevice
+import com.emi.tuyeasie.ui.AppUpdateViewModel
 import com.emi.tuyeasie.ui.DeviceNameDialog
 import com.emi.tuyeasie.ui.DeviceScreen
 import com.emi.tuyeasie.ui.DevicesScreen
@@ -53,7 +54,9 @@ import com.emi.tuyeasie.ui.MyDevicesViewModel
 import com.emi.tuyeasie.ui.OnboardingViewModel
 import com.emi.tuyeasie.ui.PairScreen
 import com.emi.tuyeasie.ui.SettingsScreen
+import com.emi.tuyeasie.ui.UpdateDialog
 import com.emi.tuyeasie.ui.nextDeviceName
+import java.io.File
 import com.emi.tuyeasie.ui.theme.LocalHaBar
 import com.emi.tuyeasie.ui.theme.OnboardingTheme
 
@@ -66,8 +69,13 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     private val viewModel by viewModels<OnboardingViewModel>()
     private val myDevicesViewModel by viewModels<MyDevicesViewModel>()
+    private val updateViewModel by viewModels<AppUpdateViewModel>()
     private val scanPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         viewModel.onScanPermissionsResult(hasScanPermissions())
+    }
+    private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val apk = updateViewModel.onInstallPermissionResult(packageManager.canRequestPackageInstalls())
+        if (apk != null) startActivity(updateViewModel.installIntent(apk))
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -77,12 +85,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             OnboardingTheme {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
+                val updateState by updateViewModel.uiState.collectAsStateWithLifecycle()
                 var tab by rememberSaveable { mutableStateOf(Tab.PAIR) }
                 val snackbar = remember { SnackbarHostState() }
                 val uriHandler = LocalUriHandler.current
                 val bar = LocalHaBar.current
                 var pendingUnpair by remember { mutableStateOf(false) }
                 var unpairFromHomeAssistant by remember { mutableStateOf(true) }
+                LaunchedEffect(updateState.pendingInstallApk) {
+                    val apk = updateState.pendingInstallApk ?: return@LaunchedEffect
+                    updateViewModel.consumePendingInstall()
+                    installApk(apk)
+                }
                 LaunchedEffect(state.permissionRequestVersion) {
                     if (state.permissionRequestVersion > 0) {
                         scanPermissions.launch(requiredScanPermissions())
@@ -200,7 +214,25 @@ class MainActivity : ComponentActivity() {
                         dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingUnpair = false }) { Text("Cancel") } }
                     )
                 }
+                if (!state.pairingActive) {
+                    UpdateDialog(
+                        state = updateState,
+                        onDownload = updateViewModel::startDownload,
+                        onInstall = updateViewModel::triggerInstall,
+                        onDismiss = updateViewModel::dismiss
+                    )
+                }
             }
+        }
+    }
+
+    private fun installApk(apkFile: File) {
+        if (packageManager.canRequestPackageInstalls()) {
+            startActivity(updateViewModel.installIntent(apkFile))
+        } else {
+            installPermission.launch(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            )
         }
     }
 
