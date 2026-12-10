@@ -24,12 +24,14 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,21 +48,25 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.emi.tuyeasie.data.AccountAuth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 
 @Composable
 fun PairScreen(
     state: OnboardingUiState,
     viewModel: OnboardingViewModel,
     onOpenWifiSettings: () -> Unit,
+    onAccountChanged: () -> Unit,
     padding: PaddingValues
 ) {
-    if (state.cameraAccountDevice != null) CameraAccountDialog(state, viewModel)
     if (state.isLoading) {
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
@@ -73,21 +79,179 @@ fun PairScreen(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (state.stage == PairStage.SETUP) SetupCards(state, viewModel) else NearbyCard(state, viewModel, onOpenWifiSettings)
+        if (state.stage == PairStage.SETUP) SetupFlow(state, viewModel, onAccountChanged)
+        else NearbyCard(state, viewModel, onOpenWifiSettings)
     }
 }
 
 @Composable
-private fun SetupCards(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    HaCard(title = "1. Home Wi-Fi") {
-        WifiFields(state, viewModel)
+private fun SetupFlow(state: OnboardingUiState, viewModel: OnboardingViewModel, onAccountChanged: () -> Unit) {
+    val stepNumber = when (state.setupStep) {
+        SetupStep.WIFI -> 1
+        SetupStep.HOME_ASSISTANT -> 2
+        SetupStep.TUYA_ACCOUNT -> 3
     }
-    HaCard(title = "2. Home Assistant (optional)") {
-        CardText("Add a URL and an administrator long-lived access token to add paired devices to Home Assistant, " +
-            "or leave both empty to only pair devices with Tuya and get their local keys.")
-        HomeAssistantFields(state, viewModel)
-        state.connectionError?.let { InlineError(it) }
-        HomeAssistantActions(state, viewModel, if (state.settings.homeAssistantConfigured) "Connect" else "Continue without it")
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            LinearProgressIndicator(
+                progress = { stepNumber / 3f },
+                modifier = Modifier.weight(1f).height(4.dp).clip(RoundedCornerShape(2.dp)),
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {}
+            )
+            Text(
+                "$stepNumber / 3",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 12.dp)
+            )
+        }
+    }
+
+    when (state.setupStep) {
+        SetupStep.WIFI -> {
+            HaCard(title = "Connect to Home Wi-Fi") {
+                WifiFields(state, viewModel)
+                state.wifiError?.let { InlineError(it) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(
+                        onClick = viewModel::continueFromWifi,
+                        enabled = state.settings.homeWifiSsid.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Continue") }
+                }
+            }
+        }
+        SetupStep.HOME_ASSISTANT -> {
+            val uriHandler = LocalUriHandler.current
+            val hassUrl = state.settings.hassUrl.trim()
+            HaCard(title = "Connect Home Assistant") {
+                CardText("Optional. Add your Home Assistant URL and administrator long-lived access token to add paired devices automatically, or skip to only pair devices and get their local keys.")
+                HomeAssistantFields(state, viewModel)
+                state.connectionError?.let { InlineError(it) }
+                if (hassUrl.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                        CardAction("Create a token", { uriHandler.openUri(hassUrl.trimEnd('/') + "/profile/security") })
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = viewModel::backToWifi,
+                        enabled = !state.testingConnection,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Back") }
+                    Spacer(Modifier.weight(1f))
+                    if (state.testingConnection) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    if (state.settings.homeAssistantConfigured) {
+                        Button(
+                            onClick = { viewModel.testConnection(fromSetup = true) },
+                            enabled = !state.testingConnection,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Connect") }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.testConnection(fromSetup = true) },
+                            enabled = !state.testingConnection,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Skip") }
+                    }
+                }
+            }
+        }
+        SetupStep.TUYA_ACCOUNT -> {
+            var showPassword by rememberSaveable { mutableStateOf(false) }
+            val emailValid = state.setupTuyaEmail.trim().contains("@")
+            HaCard(title = "Sign in to Tuya") {
+                CardText("Tuyeasie will import any devices already paired to your Tuya account.")
+                CardText("If you plan to use cameras or smart locks, Tuya requires a registered account rather than a temporary one.")
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = state.setupTuyaEmail,
+                        onValueChange = viewModel::updateSetupTuyaEmail,
+                        label = { Text("Email") },
+                        singleLine = true,
+                        enabled = !state.setupTuyaSigningIn,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = state.setupTuyaPassword,
+                        onValueChange = viewModel::updateSetupTuyaPassword,
+                        label = { Text("Password") },
+                        singleLine = true,
+                        enabled = !state.setupTuyaSigningIn,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    contentDescription = if (showPassword) "Hide password" else "Show password"
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                state.setupTuyaError?.let { InlineError(it) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = viewModel::backToHomeAssistant,
+                        enabled = !state.setupTuyaSigningIn,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Back") }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        onClick = viewModel::skipSetupTuyaAccount,
+                        enabled = !state.setupTuyaSigningIn,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Skip") }
+                    if (state.setupTuyaSigningIn) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Button(
+                        onClick = { viewModel.signInSetupTuyaAccount(onAccountChanged) },
+                        enabled = !state.setupTuyaSigningIn && emailValid && state.setupTuyaPassword.isNotBlank(),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) { Text("Sign in") }
+                }
+            }
+        }
+    }
+
+    if (state.showTuyaAccountPrompt) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissTuyaAccountPrompt,
+            title = { Text("Do you already have a Tuya account?") },
+            text = {
+                Text(
+                    "If you already use Tuya or Smart Life, signing in imports your existing devices. Otherwise Tuyeasie will create a temporary account automatically.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = viewModel::chooseYesTuyaAccount) { Text("Yes") }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::chooseNoTuyaAccount) { Text("No") }
+            }
+        )
     }
 }
 
@@ -100,7 +264,7 @@ fun HomeAssistantActions(state: OnboardingUiState, viewModel: OnboardingViewMode
         if (hassUrl.isNotEmpty()) CardAction("Create a token", { uriHandler.openUri(hassUrl.trimEnd('/') + "/profile/security") })
         Spacer(Modifier.weight(1f))
         if (state.testingConnection) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-        CardAction(action, viewModel::testConnection, enabled = !state.testingConnection)
+        CardAction(action, { viewModel.testConnection(fromSetup = false) }, enabled = !state.testingConnection)
     }
 }
 
@@ -224,7 +388,7 @@ private fun NearbyCard(state: OnboardingUiState, viewModel: OnboardingViewModel,
     val connecting = state.hotspotStatus == HotspotStatus.CONNECTING
     val pairing = state.stage == PairStage.PAIRING || connecting
     val scanning = state.hotspotStatus == HotspotStatus.SCANNING
-    val tappable = state.activationReady && !pairing && !state.preparingCameraAccount
+    val tappable = state.activationReady && !pairing && !state.upgradingAccount
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     var pickHotspot by rememberSaveable { mutableStateOf(false) }
     HaCard(
@@ -376,36 +540,93 @@ fun DeviceNameDialog(suggested: String, taken: Collection<String>, saving: Boole
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingViewModel) {
-    val busy = state.preparingCameraAccount || state.sendingCameraCode
-    var showPassword by rememberSaveable { mutableStateOf(true) }
-    val emailValid = state.cameraEmail.trim().contains("@")
-    val registering = state.cameraAuth == AccountAuth.REGISTER
+fun AccountUpgradeDialog(state: OnboardingUiState, viewModel: OnboardingViewModel, onAccountChanged: () -> Unit) {
+    if (!state.upgradeDialogOpen) return
+    val busy = state.upgradingAccount || state.sendingUpgradeCode
+    val conflict = state.crossRegionConflict
+    if (conflict != null) {
+        val count = conflict.guestDeviceCount
+        val noun = if (count == 1) "device" else "devices"
+        AlertDialog(
+            onDismissRequest = { if (!busy) viewModel.dismissUpgradeDialog() },
+            title = { Text("Different Tuya data center") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "Your existing account is in the ${dataCenterName(conflict.targetRegion)}, while your temporary account is in the ${dataCenterName(conflict.guestRegion)}. Tuya cannot move devices between data centers, so the $count $noun under your temporary account will need to be paired again if you switch.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Or create a new account instead to upgrade your temporary account in place and keep those $count $noun (devices from your existing account won't be imported).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = viewModel::switchToCreateNewAccountFromConflict,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("Create new account") }
+                    OutlinedButton(
+                        onClick = { viewModel.confirmUpgradeAccount(onAccountChanged, forceCrossRegion = true) },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) { Text("Switch anyway", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::dismissUpgradeDialog, enabled = !busy) { Text("Cancel") }
+            }
+        )
+        return
+    }
+
+    var showPassword by rememberSaveable { mutableStateOf(false) }
+    val emailValid = state.upgradeEmail.trim().contains("@")
+    val creating = state.upgradeHasGuest && state.upgradeMode == UpgradeAccountMode.NEW
+    val title = when {
+        state.upgradeForStrongBindDevice -> "Tuya account required"
+        state.upgradeHasGuest -> "Tuya account"
+        else -> "Sign in to Tuya"
+    }
+    val explanation = when {
+        state.upgradeForStrongBindDevice ->
+            "Cameras and smart locks require a registered Tuya account. Creating a new account upgrades your temporary account and keeps your devices; signing in to an existing account moves your devices over when in the same data center."
+        state.upgradeHasGuest ->
+            "Upgrade your temporary account to a permanent one, or sign in to an existing Tuya account. Devices in the same data center move over automatically."
+        else ->
+            "Tuyeasie will import any devices already paired to your account."
+    }
+    val confirmLabel = when {
+        state.upgradeForStrongBindDevice -> "Continue and pair"
+        creating -> "Create account"
+        else -> "Sign in"
+    }
     AlertDialog(
-        onDismissRequest = { if (!busy) viewModel.dismissCameraAccount() },
-        title = { Text("Camera account") },
+        onDismissRequest = { if (!busy) viewModel.dismissUpgradeDialog() },
+        title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Cameras pair to your own Tuya account. If you lose this email and password, you won't be able to reset this camera again.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error
-                )
-                val choices = listOf(AccountAuth.LOGIN to "Existing account", AccountAuth.REGISTER to "New account")
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    choices.forEachIndexed { index, (auth, label) ->
-                        SegmentedButton(
-                            selected = state.cameraAuth == auth,
-                            onClick = { viewModel.updateCameraAuth(auth) },
-                            enabled = !busy,
-                            shape = SegmentedButtonDefaults.itemShape(index, choices.size),
-                            label = { Text(label, maxLines = 1) }
-                        )
+                Text(explanation, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (state.upgradeHasGuest) {
+                    val choices = listOf(
+                        UpgradeAccountMode.EXISTING to "Existing account",
+                        UpgradeAccountMode.NEW to "New account"
+                    )
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        choices.forEachIndexed { index, (mode, label) ->
+                            SegmentedButton(
+                                selected = state.upgradeMode == mode,
+                                onClick = { viewModel.updateUpgradeMode(mode) },
+                                enabled = !busy,
+                                shape = SegmentedButtonDefaults.itemShape(index, choices.size),
+                                label = { Text(label, maxLines = 1) }
+                            )
+                        }
                     }
                 }
                 OutlinedTextField(
-                    value = state.cameraEmail,
-                    onValueChange = viewModel::updateCameraEmail,
+                    value = state.upgradeEmail,
+                    onValueChange = viewModel::updateUpgradeEmail,
                     label = { Text("Email") },
                     singleLine = true,
                     enabled = !busy,
@@ -413,8 +634,8 @@ private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingV
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = state.cameraPassword,
-                    onValueChange = viewModel::updateCameraPassword,
+                    value = state.upgradePassword,
+                    onValueChange = viewModel::updateUpgradePassword,
                     label = { Text("Password") },
                     singleLine = true,
                     enabled = !busy,
@@ -430,59 +651,63 @@ private fun CameraAccountDialog(state: OnboardingUiState, viewModel: OnboardingV
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (registering) {
+                if (creating) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedTextField(
-                            value = state.cameraVerificationCode,
-                            onValueChange = viewModel::updateCameraVerificationCode,
+                            value = state.upgradeVerificationCode,
+                            onValueChange = viewModel::updateUpgradeVerificationCode,
                             label = { Text("Email code") },
                             singleLine = true,
-                            enabled = !state.preparingCameraAccount,
+                            enabled = !state.upgradingAccount,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedButton(
-                            onClick = viewModel::sendCameraVerificationCode,
+                            onClick = viewModel::sendUpgradeVerificationCode,
                             enabled = !busy && emailValid
                         ) {
                             Text(
                                 when {
-                                    state.sendingCameraCode -> "Sending…"
-                                    state.cameraCodeSent -> "Resend"
+                                    state.sendingUpgradeCode -> "Sending…"
+                                    state.upgradeCodeSent -> "Resend"
                                     else -> "Send code"
                                 },
                                 maxLines = 1
                             )
                         }
                     }
-                    if (state.cameraCodeSent) {
+                    if (state.upgradeCodeSent) {
                         Text(
-                            "Verification code sent to ${state.cameraEmail.trim()}.",
+                            "Verification code sent to ${state.upgradeEmail.trim()}.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                if (state.preparingCameraAccount) {
+                if (state.upgradingAccount) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text(if (registering) "Creating the account…" else "Signing in…")
+                        Text(state.upgradeProgress ?: "Working…")
                     }
                 }
-                state.cameraAccountError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                state.upgradeError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                }
             }
         },
         confirmButton = {
             TextButton(
-                onClick = viewModel::confirmCameraAccount,
-                enabled = !busy && emailValid && state.cameraPassword.isNotBlank() &&
-                    (!registering || state.cameraVerificationCode.trim().isNotEmpty())
-            ) { Text("Save and pair") }
+                onClick = { viewModel.confirmUpgradeAccount(onAccountChanged) },
+                enabled = !busy && emailValid && state.upgradePassword.isNotBlank() &&
+                    (!creating || state.upgradeVerificationCode.trim().isNotEmpty())
+            ) { Text(confirmLabel) }
         },
-        dismissButton = { TextButton(onClick = viewModel::dismissCameraAccount, enabled = !busy) { Text("Cancel") } }
+        dismissButton = {
+            TextButton(onClick = viewModel::dismissUpgradeDialog, enabled = !busy) { Text("Cancel") }
+        }
     )
 }

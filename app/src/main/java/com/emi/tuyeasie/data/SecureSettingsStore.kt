@@ -29,10 +29,6 @@ data class ActivatedDevice(
     val iconUrl: String? = null
 )
 
-// Tuya's US data center, for every account Tuyeasie creates. Accounts only serve pairing and the odd
-// cloud call afterwards; Home Assistant controls devices locally, so the region's latency never matters.
-const val NEW_ACCOUNT_COUNTRY_CODE = "1"
-
 // countryCode picks the Tuya data center the account lives in, so it is fixed when the account is created.
 data class TuyaAccount(
     val uid: String,
@@ -80,7 +76,34 @@ class SecureSettingsStore(context: Context) {
     )
 
     init {
-        migrateAccountCountryCodes()
+        removeStaleKeys()
+    }
+
+    private fun removeStaleKeys() {
+        val keys = preferences.all.keys
+        val currentUid = if (preferences.contains(KEY_TUYA_KIND)) preferences.getString(KEY_TUYA_UID, null) else null
+        val stale = keys.filter { key ->
+            key in STALE_KEYS ||
+                key.startsWith(STALE_EXTRA_PASSWORD_PREFIX) ||
+                (key.startsWith(KEY_CACHED_DEVICES_PREFIX) && key != KEY_CACHED_DEVICES_PREFIX + currentUid) ||
+                (key.startsWith(KEY_DATA_CENTER_PREFIX) && key != KEY_DATA_CENTER_PREFIX + currentUid)
+        }.toMutableList()
+        if (currentUid == null && preferences.contains(KEY_TUYA_UID)) {
+            stale += listOf(KEY_TUYA_UID, KEY_TUYA_PASSWORD, KEY_TUYA_COUNTRY_CODE, KEY_TUYA_USER)
+        }
+        val toRemove = stale.filter { it in keys }
+        if (toRemove.isEmpty()) return
+        val editor = preferences.edit()
+        toRemove.forEach(editor::remove)
+        check(editor.commit()) { "Unable to remove stale settings" }
+    }
+
+    fun isSetupCompleted(): Boolean = preferences.getBoolean(KEY_SETUP_COMPLETED, false)
+
+    fun markSetupCompleted() {
+        check(preferences.edit().putBoolean(KEY_SETUP_COMPLETED, true).commit()) {
+            "Unable to persist setup completion"
+        }
     }
 
     fun loadSettings(): AppSettings = AppSettings(
@@ -102,53 +125,46 @@ class SecureSettingsStore(context: Context) {
         check(committed) { "Unable to persist encrypted settings" }
     }
 
-    // The guest account's SDK User JSON, which loginSuccess() restores without a cloud login.
-    // Null for legacy temporary accounts saved with a uid/password before guest accounts were used.
+    // The temporary guest account's SDK User JSON, which loginSuccess() restores without a cloud login.
     fun loadTuyaUserJson(): String? = preferences.getString(KEY_TUYA_USER, null)
 
-    fun saveGeneratedTuyaAccount(account: TuyaAccount, userJson: String? = null) {
+    fun loadTuyaAccount(): SavedTuyaAccount? {
+        val uid = preferences.getString(KEY_TUYA_UID, null) ?: return null
+        val kindName = preferences.getString(KEY_TUYA_KIND, null) ?: return null
+        val account = TuyaAccount(
+            uid = uid,
+            password = checkNotNull(preferences.getString(KEY_TUYA_PASSWORD, null)) { "Stored Tuya account has no password" },
+            countryCode = checkNotNull(preferences.getString(KEY_TUYA_COUNTRY_CODE, null)) { "Stored Tuya account has no country code" }
+        )
+        return SavedTuyaAccount(TuyaAccountKind.valueOf(kindName), account)
+    }
+
+    fun saveTuyaAccount(saved: SavedTuyaAccount, userJson: String? = null) {
+        val previousUid = preferences.getString(KEY_TUYA_UID, null)
         val editor = preferences.edit()
-            .putString(KEY_TUYA_UID, account.uid)
-            .putString(KEY_TUYA_PASSWORD, account.password)
-            .putString(KEY_TUYA_COUNTRY_CODE, account.countryCode)
-            .remove(KEY_TUYA_REGION_GUESSED)
+            .putString(KEY_TUYA_KIND, saved.kind.name)
+            .putString(KEY_TUYA_UID, saved.account.uid)
+            .putString(KEY_TUYA_PASSWORD, saved.account.password)
+            .putString(KEY_TUYA_COUNTRY_CODE, saved.account.countryCode)
         if (userJson != null) editor.putString(KEY_TUYA_USER, userJson) else editor.remove(KEY_TUYA_USER)
+        if (previousUid != null && previousUid != saved.account.uid) {
+            editor.remove(KEY_CACHED_DEVICES_PREFIX + previousUid).remove(KEY_DATA_CENTER_PREFIX + previousUid)
+        }
         check(editor.commit()) { "Unable to persist Tuya account" }
     }
 
-    fun loadCameraAccount(): TuyaAccount? {
-        val uid = preferences.getString(KEY_CAMERA_EMAIL, null) ?: return null
-        return TuyaAccount(uid, checkNotNull(preferences.getString(KEY_CAMERA_PASSWORD, null)) {
-            "Stored camera account has no password"
-        }, checkNotNull(preferences.getString(KEY_CAMERA_COUNTRY_CODE, null)) {
-            "Stored camera account has no country code"
-        })
-    }
-
-    fun saveCameraAccount(account: TuyaAccount) {
+    /** Moves cached device list and data center when a guest account upgrades in place to an email account. */
+    fun remapAccountData(fromUid: String, toUid: String) {
+        if (fromUid == toUid) return
         val editor = preferences.edit()
-            .putString(KEY_CAMERA_EMAIL, account.uid)
-            .putString(KEY_CAMERA_PASSWORD, account.password)
-            .putString(KEY_CAMERA_COUNTRY_CODE, account.countryCode)
-            .remove(KEY_CAMERA_REGION_GUESSED)
-            .remove(KEY_EXTRA_ACCOUNTS)
-        preferences.all.keys
-            .filter { it.startsWith(KEY_EXTRA_PASSWORD_PREFIX) }
-            .forEach { editor.remove(it) }
-        val committed = editor.commit()
-        check(committed) { "Unable to persist camera account" }
-    }
-
-    // A guessed code is the phone locale's, recorded for an account saved before codes were stored per account.
-    fun isRegionGuessed(kind: TuyaAccountKind): Boolean = preferences.getBoolean(regionGuessedKey(kind), false)
-
-    fun markRegionGuessed(kind: TuyaAccountKind) {
-        check(preferences.edit().putBoolean(regionGuessedKey(kind), true).commit()) { "Unable to persist the guessed region" }
-    }
-
-    private fun regionGuessedKey(kind: TuyaAccountKind) = when (kind) {
-        TuyaAccountKind.TEMPORARY -> KEY_TUYA_REGION_GUESSED
-        TuyaAccountKind.USER -> KEY_CAMERA_REGION_GUESSED
+        preferences.getString(KEY_CACHED_DEVICES_PREFIX + fromUid, null)?.let {
+            editor.putString(KEY_CACHED_DEVICES_PREFIX + toUid, it)
+        }
+        preferences.getString(KEY_DATA_CENTER_PREFIX + fromUid, null)?.let {
+            editor.putString(KEY_DATA_CENTER_PREFIX + toUid, it)
+        }
+        editor.remove(KEY_CACHED_DEVICES_PREFIX + fromUid).remove(KEY_DATA_CENTER_PREFIX + fromUid)
+        check(editor.commit()) { "Unable to remap Tuya account cache" }
     }
 
     // Tuya's code for the data center the account last signed in to, such as "EU"; null until it has signed in.
@@ -160,55 +176,17 @@ class SecureSettingsStore(context: Context) {
         }
     }
 
-    fun loadExistingTuyaAccount(): TuyaAccount? {
-        val uid = preferences.getString(KEY_TUYA_UID, null) ?: return null
-        return TuyaAccount(uid, checkNotNull(preferences.getString(KEY_TUYA_PASSWORD, null)) {
-            "Stored Tuya account has no password"
-        }, checkNotNull(preferences.getString(KEY_TUYA_COUNTRY_CODE, null)) {
-            "Stored Tuya account has no country code"
-        })
-    }
-
-    // Accounts saved before 2.6.1 have no stored code; they signed in with the phone's locale every time, so
-    // that code is kept and marked guessed until a sign-in probe confirms the data center the account is in.
-    private fun migrateAccountCountryCodes() {
-        val legacy = listOf(
-            Triple(KEY_TUYA_UID, KEY_TUYA_COUNTRY_CODE, KEY_TUYA_REGION_GUESSED),
-            Triple(KEY_CAMERA_EMAIL, KEY_CAMERA_COUNTRY_CODE, KEY_CAMERA_REGION_GUESSED)
-        ).filter { (uidKey, codeKey) -> preferences.contains(uidKey) && !preferences.contains(codeKey) }
-        if (legacy.isEmpty()) return
-        val code = CountryCodeProvider.current(appContext)
-        val editor = preferences.edit()
-        legacy.forEach { (_, codeKey, guessedKey) -> editor.putString(codeKey, code).putBoolean(guessedKey, true) }
-        check(editor.commit()) { "Unable to persist Tuya account country codes" }
-    }
-
-    fun deleteGeneratedTuyaAccount(expectedUid: String? = null) {
+    fun deleteTuyaAccount(expectedUid: String? = null) {
         val uid = preferences.getString(KEY_TUYA_UID, null)
         if (expectedUid != null && uid != expectedUid) return
-        val editor = preferences.edit().remove(KEY_TUYA_UID).remove(KEY_TUYA_PASSWORD).remove(KEY_TUYA_COUNTRY_CODE)
-            .remove(KEY_TUYA_USER)
-            .remove(KEY_TUYA_REGION_GUESSED)
-        if (uid != null) editor.remove(KEY_CACHED_DEVICES_PREFIX + uid).remove(KEY_DATA_CENTER_PREFIX + uid)
-        val committed = editor.commit()
-        check(committed) { "Unable to delete Tuya account" }
-    }
-
-    fun deleteCameraAccount(expectedUid: String? = null) {
-        val uid = preferences.getString(KEY_CAMERA_EMAIL, null)
-        if (expectedUid != null && uid != expectedUid) return
         val editor = preferences.edit()
-            .remove(KEY_CAMERA_EMAIL)
-            .remove(KEY_CAMERA_PASSWORD)
-            .remove(KEY_CAMERA_COUNTRY_CODE)
-            .remove(KEY_CAMERA_REGION_GUESSED)
-            .remove(KEY_EXTRA_ACCOUNTS)
-        preferences.all.keys
-            .filter { it.startsWith(KEY_EXTRA_PASSWORD_PREFIX) }
-            .forEach { editor.remove(it) }
+            .remove(KEY_TUYA_KIND)
+            .remove(KEY_TUYA_UID)
+            .remove(KEY_TUYA_PASSWORD)
+            .remove(KEY_TUYA_COUNTRY_CODE)
+            .remove(KEY_TUYA_USER)
         if (uid != null) editor.remove(KEY_CACHED_DEVICES_PREFIX + uid).remove(KEY_DATA_CENTER_PREFIX + uid)
-        val committed = editor.commit()
-        check(committed) { "Unable to delete camera account" }
+        check(editor.commit()) { "Unable to delete Tuya account" }
     }
 
     fun loadOnvifRecord(deviceId: String): OnvifRecord? {
@@ -605,7 +583,6 @@ class SecureSettingsStore(context: Context) {
             settings.homeWifiPassword,
             settings.homeWifiSsid,
             device.localKey,
-            loadCameraAccount()?.password.orEmpty(),
             preferences.getString(KEY_TUYA_PASSWORD, null).orEmpty()
         ).plus(
             preferences.all
@@ -625,18 +602,22 @@ class SecureSettingsStore(context: Context) {
         const val KEY_COUNTRY_CODE = "country_code"
         const val KEY_WIFI_SSID = "home_wifi_ssid"
         const val KEY_WIFI_PASSWORD = "home_wifi_password"
+        const val KEY_SETUP_COMPLETED = "setup_completed"
+        const val KEY_TUYA_KIND = "tuya_account_kind"
         const val KEY_TUYA_UID = "tuya_uid"
         const val KEY_TUYA_PASSWORD = "tuya_password"
         const val KEY_TUYA_COUNTRY_CODE = "tuya_country_code"
         const val KEY_TUYA_USER = "tuya_user_json"
-        const val KEY_CAMERA_EMAIL = "camera_account_email"
-        const val KEY_CAMERA_PASSWORD = "camera_account_password"
-        const val KEY_CAMERA_COUNTRY_CODE = "camera_account_country_code"
-        const val KEY_TUYA_REGION_GUESSED = "tuya_country_code_guessed"
-        const val KEY_CAMERA_REGION_GUESSED = "camera_account_country_code_guessed"
         const val KEY_DATA_CENTER_PREFIX = "data_center_"
-        const val KEY_EXTRA_ACCOUNTS = "extra_tuya_accounts"
-        const val KEY_EXTRA_PASSWORD_PREFIX = "extra_tuya_password_"
+        const val STALE_EXTRA_PASSWORD_PREFIX = "extra_tuya_password_"
+        val STALE_KEYS = setOf(
+            "camera_account_email",
+            "camera_account_password",
+            "camera_account_country_code",
+            "camera_account_country_code_guessed",
+            "tuya_country_code_guessed",
+            "extra_tuya_accounts"
+        )
         const val ONVIF_PREFIX = "onvif_"
         const val ONVIF_ADDRESS_SUFFIX = "_address"
         const val KEY_CAPABILITIES_PREFIX = "capabilities_"

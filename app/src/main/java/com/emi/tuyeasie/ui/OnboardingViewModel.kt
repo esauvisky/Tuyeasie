@@ -8,8 +8,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.thingclips.smart.sdk.bean.DeviceBean
+import com.emi.tuyeasie.data.AccountSwitchOutcome
 import com.emi.tuyeasie.data.ActivatedDevice
-import com.emi.tuyeasie.data.AccountAuth
 import com.emi.tuyeasie.data.AppSettings
 import com.emi.tuyeasie.data.BleDeviceRepository
 import com.emi.tuyeasie.data.AddressSource
@@ -44,7 +44,7 @@ import com.emi.tuyeasie.data.OpenPort
 import com.emi.tuyeasie.data.PortScanner
 import com.emi.tuyeasie.data.SecureSettingsStore
 import com.emi.tuyeasie.data.TuyaAccount
-import com.emi.tuyeasie.data.NEW_ACCOUNT_COUNTRY_CODE
+import com.emi.tuyeasie.data.TuyaAccountKind
 import com.emi.tuyeasie.data.TuyaActivationRepository
 import com.emi.tuyeasie.data.TuyaBleDevice
 import com.emi.tuyeasie.data.TuyaHotspot
@@ -77,6 +77,8 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 
 enum class PairStage { SETUP, NEARBY, PAIRING }
+enum class SetupStep { WIFI, HOME_ASSISTANT, TUYA_ACCOUNT }
+enum class UpgradeAccountMode { EXISTING, NEW }
 enum class HotspotStatus { IDLE, PREPARING, READY, SCANNING, CONNECTING, CONNECTED, ERROR }
 enum class ActivationStatus { IDLE, ACTIVATING, IMPORTING, FAILED, COMPLETE }
 enum class OnvifStatus { IDLE, CONFIGURING, FAILED, COMPLETE }
@@ -89,6 +91,13 @@ const val MANUAL_PAIRING_KEY = "manual"
 data class OnboardingUiState(
     val isLoading: Boolean = true,
     val stage: PairStage = PairStage.SETUP,
+    val setupStep: SetupStep = SetupStep.WIFI,
+    val wifiError: String? = null,
+    val showTuyaAccountPrompt: Boolean = false,
+    val setupTuyaEmail: String = "",
+    val setupTuyaPassword: String = "",
+    val setupTuyaSigningIn: Boolean = false,
+    val setupTuyaError: String? = null,
     val pairingKey: String? = null,
     val pairingName: String? = null,
     val pairingBluetooth: Boolean = false,
@@ -101,8 +110,8 @@ data class OnboardingUiState(
     val namingDevice: ActivatedDevice? = null,
     val savingDeviceName: Boolean = false,
     val deviceNameError: String? = null,
-    // Names given while this screen lived; the Devices list only learns them on its next refresh.
-    val sessionDeviceNames: List<String> = emptyList(),
+    // Names given since the last Devices refresh, keyed by deviceId so renames/re-pairs replace them.
+    val sessionDeviceNames: Map<String, String> = emptyMap(),
     // Null until checked, and for a device with no open port to try.
     val online: Boolean? = null,
     val settings: AppSettings = AppSettings(),
@@ -129,15 +138,19 @@ data class OnboardingUiState(
     val activationError: String? = null,
     val activatedDevice: ActivatedDevice? = null,
     val showLocalKey: Boolean = false,
-    val cameraAccountDevice: TuyaBleDevice? = null,
-    val cameraEmail: String = "",
-    val cameraPassword: String = "",
-    val cameraVerificationCode: String = "",
-    val cameraCodeSent: Boolean = false,
-    val sendingCameraCode: Boolean = false,
-    val cameraAuth: AccountAuth = AccountAuth.LOGIN,
-    val cameraAccountError: String? = null,
-    val preparingCameraAccount: Boolean = false,
+    val upgradeDialogOpen: Boolean = false,
+    val upgradeHasGuest: Boolean = false,
+    val upgradeForStrongBindDevice: Boolean = false,
+    val upgradeMode: UpgradeAccountMode = UpgradeAccountMode.EXISTING,
+    val upgradeEmail: String = "",
+    val upgradePassword: String = "",
+    val upgradeVerificationCode: String = "",
+    val upgradeCodeSent: Boolean = false,
+    val sendingUpgradeCode: Boolean = false,
+    val upgradingAccount: Boolean = false,
+    val upgradeProgress: String? = null,
+    val upgradeError: String? = null,
+    val crossRegionConflict: AccountSwitchOutcome.CrossRegionConflict? = null,
     val onvifStatus: OnvifStatus = OnvifStatus.IDLE,
     val onvifError: String? = null,
     val onvifProgress: String? = null,
@@ -184,11 +197,11 @@ data class OnboardingUiState(
     val pairingActive: Boolean
         get() = stage == PairStage.PAIRING || hotspotStatus == HotspotStatus.CONNECTING ||
             activationStatus == ActivationStatus.ACTIVATING || activationStatus == ActivationStatus.IMPORTING ||
-            preparingCameraAccount || sendingCameraCode || namingDevice != null
+            upgradingAccount || sendingUpgradeCode || namingDevice != null
 
     val busy: Boolean
-        get() = activationStatus == ActivationStatus.ACTIVATING || testingConnection || preparingCameraAccount ||
-            sendingCameraCode || onvifStatus == OnvifStatus.CONFIGURING || mutation != null
+        get() = activationStatus == ActivationStatus.ACTIVATING || testingConnection || setupTuyaSigningIn ||
+            upgradingAccount || sendingUpgradeCode || onvifStatus == OnvifStatus.CONFIGURING || mutation != null
 }
 
 /**
@@ -240,10 +253,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private val _uiState = kotlinx.coroutines.flow.MutableStateFlow(OnboardingUiState())
     private val importGeneration = AtomicLong(0)
     private val scanGeneration = AtomicLong(0)
-    private var pendingCameraDevice: TuyaBleDevice? = null
-    private var pendingCameraAccount: TuyaAccount? = null
+    private var pendingUpgradeDevice: TuyaBleDevice? = null
     private var pendingAfterReady: ((TuyaAccount) -> Unit)? = null
-    private var sessionIsCamera = false
     private var pendingLookupUuid: String? = null
     private var wifiScanPending = false
     private var bleScanPending = false
@@ -307,28 +318,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             override fun onFailure(stage: String, code: String, message: String) {
-                if (current.preparingCameraAccount && pendingCameraDevice != null) {
-                    val device = checkNotNull(pendingCameraDevice)
-                    val attempted = pendingCameraAccount
-                    pendingCameraDevice = null
-                    pendingCameraAccount = null
-                    pendingAfterReady = null
-                    val detail = "$stage failed ($code): " +
-                        sanitizeError(message, current.settings, current.activatedDevice, attempted?.password, *accountSecrets())
-                    update {
-                        copy(
-                            preparingCameraAccount = false,
-                            hotspotStatus = HotspotStatus.READY,
-                            cameraAccountDevice = device,
-                            cameraEmail = checkNotNull(attempted) { "Camera attempt has no account" }.uid,
-                            cameraPassword = attempted.password,
-                            cameraAccountError = detail
-                        )
-                    }
-                    return
-                }
-                pendingCameraDevice = null
-                pendingCameraAccount = null
+                pendingUpgradeDevice = null
                 pendingAfterReady = null
                 val sanitized = sanitizeError(message, current.settings, current.activatedDevice, *accountSecrets())
                 val detail = if (sanitized.contains("timeout", ignoreCase = true) ||
@@ -343,17 +333,17 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                     hotspotRepository.disconnect()
                     update {
                         copy(
-                            preparingCameraAccount = false,
+                            upgradingAccount = false,
                             activationStatus = ActivationStatus.FAILED,
                             activationError = detail,
                             activationProgress = null
                         )
                     }
                 } else {
-                    val guestExpired = !sessionIsCamera && store.loadTuyaUserJson() != null && isSessionExpiredError(code)
+                    val guestExpired = store.loadTuyaAccount()?.kind == TuyaAccountKind.TEMPORARY && isSessionExpiredError(code)
                     update {
                         copy(
-                            preparingCameraAccount = false,
+                            upgradingAccount = false,
                             hotspotStatus = HotspotStatus.ERROR,
                             activationReady = false,
                             hotspotError = if (guestExpired) {
@@ -430,10 +420,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
 
-            override fun onProductInfo(uuid: String, name: String) {
+            override fun onProductInfo(uuid: String, name: String, bindLevel: Int) {
                 update {
                     copy(bleDevices = bleDevices.map {
-                        if (it.uuid == uuid) it.copy(productName = name) else it
+                        if (it.uuid == uuid) it.copy(productName = name, bindLevel = bindLevel) else it
                     })
                 }
                 val lookup = pendingLookupUuid == uuid
@@ -465,9 +455,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch {
             val settings = withContext(Dispatchers.IO) { store.loadSettings() }
+            val setupDone = withContext(Dispatchers.IO) { store.isSetupCompleted() }
             update { copy(isLoading = false, settings = settings) }
-            // A saved, complete setup goes straight to pairing, once Home Assistant answers when one is set.
-            if (validateSettings(settings) == null) testConnection()
+            // A completed setup goes straight to pairing, once Home Assistant answers when one is set.
+            if (setupDone && validateSettings(settings) == null) testConnection(fromSetup = false)
         }
     }
 
@@ -504,7 +495,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateHomeWifiSsid(value: String) = update {
-        copy(settings = settings.copy(homeWifiSsid = value), connectionError = null)
+        copy(settings = settings.copy(homeWifiSsid = value), wifiError = null, connectionError = null)
     }
 
     fun updateHomeWifiPassword(value: String) = update {
@@ -543,19 +534,99 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleLocalKeyVisibility() = update { copy(showLocalKey = !showLocalKey) }
 
+    fun clearSessionDeviceNames() = update { copy(sessionDeviceNames = emptyMap()) }
+
     /** Picks up the settings and accounts an import just wrote to storage. */
     fun reloadSettings() {
         check(!current.busy) { "Settings cannot be reloaded while the app is busy" }
         viewModelScope.launch {
             val settings = withContext(Dispatchers.IO) { store.loadSettings() }
-            update { copy(settings = settings) }
-            // Pairing is signed in with the account that was saved before the import.
-            if (current.stage == PairStage.NEARBY) enterNearby()
-            if (validateSettings(settings) == null) testConnection()
+            update { copy(settings = settings, showTuyaAccountPrompt = false, sessionDeviceNames = emptyMap()) }
+            if (current.stage == PairStage.NEARBY) {
+                enterNearby()
+            } else if (store.isSetupCompleted() && validateSettings(settings) == null) {
+                testConnection(fromSetup = false)
+            }
         }
     }
 
-    fun testConnection() {
+    fun continueFromWifi() {
+        val settings = normalizedSettings()
+        if (settings.homeWifiSsid.isBlank()) {
+            update { copy(wifiError = "Choose the 2.4 GHz Wi-Fi network your devices should join.") }
+            return
+        }
+        update { copy(settings = settings, wifiError = null, connectionError = null, setupStep = SetupStep.HOME_ASSISTANT) }
+        viewModelScope.launch { withContext(Dispatchers.IO) { store.saveSettings(settings) } }
+    }
+
+    fun backToWifi() = update { copy(setupStep = SetupStep.WIFI, connectionError = null) }
+
+    fun backToHomeAssistant() = update { copy(setupStep = SetupStep.HOME_ASSISTANT, setupTuyaError = null) }
+
+    fun dismissTuyaAccountPrompt() = update { copy(showTuyaAccountPrompt = false) }
+
+    fun chooseNoTuyaAccount() {
+        update { copy(showTuyaAccountPrompt = false) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { store.markSetupCompleted() }
+            enterNearby()
+        }
+    }
+
+    fun chooseYesTuyaAccount() = update {
+        copy(
+            showTuyaAccountPrompt = false,
+            setupStep = SetupStep.TUYA_ACCOUNT,
+            setupTuyaEmail = "",
+            setupTuyaPassword = "",
+            setupTuyaError = null
+        )
+    }
+
+    fun updateSetupTuyaEmail(value: String) = update { copy(setupTuyaEmail = value, setupTuyaError = null) }
+
+    fun updateSetupTuyaPassword(value: String) = update { copy(setupTuyaPassword = value, setupTuyaError = null) }
+
+    fun skipSetupTuyaAccount() {
+        if (current.setupTuyaSigningIn) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { store.markSetupCompleted() }
+            enterNearby()
+        }
+    }
+
+    fun signInSetupTuyaAccount(onSignedIn: () -> Unit) {
+        if (current.setupTuyaSigningIn) return
+        val email = current.setupTuyaEmail.trim()
+        val password = current.setupTuyaPassword
+        if (!email.contains("@") || password.isBlank()) {
+            update { copy(setupTuyaError = "Enter an email address and password.") }
+            return
+        }
+        update { copy(setupTuyaSigningIn = true, setupTuyaError = null) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    sdkLock.withLock { accountRepository.signInInitialAccount(email, password) }
+                    store.markSetupCompleted()
+                }
+            } catch (e: TuyaSdkException) {
+                update {
+                    copy(
+                        setupTuyaSigningIn = false,
+                        setupTuyaError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, password, *accountSecrets())
+                    )
+                }
+                return@launch
+            }
+            update { copy(setupTuyaSigningIn = false, setupTuyaEmail = "", setupTuyaPassword = "") }
+            onSignedIn()
+            enterNearby()
+        }
+    }
+
+    fun testConnection(fromSetup: Boolean = current.stage == PairStage.SETUP) {
         val settings = normalizedSettings()
         val validationError = validateSettings(settings)
         if (validationError != null) {
@@ -566,7 +637,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             update { copy(settings = settings, connectionVerified = false, connectionError = null) }
             viewModelScope.launch {
                 withContext(Dispatchers.IO) { store.saveSettings(settings) }
-                if (current.stage == PairStage.SETUP) enterNearby()
+                if (current.stage == PairStage.SETUP) {
+                    if (fromSetup) update { copy(showTuyaAccountPrompt = true) } else enterNearby()
+                }
             }
             return
         }
@@ -596,7 +669,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                         connectionError = null
                     )
                 }
-                if (current.stage == PairStage.SETUP) enterNearby()
+                if (current.stage == PairStage.SETUP) {
+                    if (fromSetup) update { copy(showTuyaAccountPrompt = true) } else enterNearby()
+                }
             } catch (exception: HomeAssistantException) {
                 update {
                     copy(
@@ -624,15 +699,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun prepareActivation() {
-        sessionIsCamera = false
-        pendingCameraDevice = null
-        pendingCameraAccount = null
+        pendingUpgradeDevice = null
         pendingAfterReady = null
         pendingLookupUuid = null
         bleRepository.stop()
         update {
             copy(
-                preparingCameraAccount = false,
+                upgradingAccount = false,
                 hotspots = emptyList(),
                 bleDevices = emptyList(),
                 hotspotStatus = HotspotStatus.PREPARING,
@@ -642,10 +715,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 guestSessionExpired = false
             )
         }
-        withConfirmedRegions {
-            pairingAccount = null
-            runPrepare(null, AccountAuth.TEMPORARY)
-        }
+        pairingAccount = null
+        runPrepare()
     }
 
     /** Deletes an expired guest temporary account and creates a fresh one. */
@@ -654,6 +725,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         update {
             copy(
                 guestSessionExpired = false,
+                sessionDeviceNames = emptyMap(),
                 hotspotStatus = HotspotStatus.PREPARING,
                 activationReady = false,
                 hotspotMessage = "Creating a new temporary Tuya account…",
@@ -663,7 +735,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             sdkLock.withLock {
                 clearSessionLocally()
-                withContext(Dispatchers.IO) { store.deleteGeneratedTuyaAccount() }
+                withContext(Dispatchers.IO) { store.deleteTuyaAccount() }
             }
             prepareActivation()
         }
@@ -673,14 +745,15 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     fun ensurePairingSession() {
         val account = pairingAccount ?: return
         if (current.stage != PairStage.NEARBY || current.pairingActive || !current.activationReady) return
-        if (lastSignedInTuyaUid == account.uid) return
+        val savedUid = store.loadTuyaAccount()?.account?.uid
+        if (lastSignedInTuyaUid == account.uid && savedUid == account.uid) return
         prepareActivation()
     }
 
-    private fun runPrepare(account: TuyaAccount?, auth: AccountAuth, verificationCode: String? = null) {
+    private fun runPrepare() {
         prepareJob?.cancel()
         prepareJob = viewModelScope.launch {
-            sdkLock.withLock { activationRepository.prepareSuspended(account, auth, verificationCode) }
+            sdkLock.withLock { activationRepository.prepareSuspended() }
         }
     }
 
@@ -719,8 +792,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun connectToBleDevice(uuid: String) {
-        // A tap while a lookup, account dialog or account switch is in flight is a double-tap, not an error.
-        if (pendingLookupUuid != null || current.cameraAccountDevice != null || current.preparingCameraAccount) return
+        // A tap while a lookup or account dialog is in flight is a double-tap, not an error.
+        if (pendingLookupUuid != null || current.upgradeDialogOpen || current.upgradingAccount) return
         check(current.activationReady) { "Activation is not ready" }
         val device = current.bleDevices.single { it.uuid == uuid }
         if (device.productName == null) {
@@ -743,238 +816,232 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     private fun routeBleDevice(device: TuyaBleDevice) {
         bleRepository.stop()
         bleScanPending = false
-        if (device.productName.orEmpty().contains("camera", ignoreCase = true)) {
-            // Read storage, not a cache: My Devices can forget the account while this screen lives.
-            if (store.loadCameraAccount() != null) {
-                withConfirmedRegions {
-                    prepareCameraAccount(checkNotNull(store.loadCameraAccount()) { "Camera account vanished while confirming its region" },
-                        device, isNew = false, auth = AccountAuth.LOGIN)
-                }
-                return
-            }
+        val saved = store.loadTuyaAccount()
+        if (device.requiresRegisteredAccount && saved?.kind != TuyaAccountKind.USER) {
+            pendingUpgradeDevice = device
             update {
                 copy(
                     pairingKey = null,
                     pairingName = null,
                     hotspotStatus = HotspotStatus.READY,
-                    cameraAccountDevice = device,
-                    cameraEmail = "",
-                    cameraPassword = "",
-                    cameraVerificationCode = "",
-                    cameraCodeSent = false,
-                    sendingCameraCode = false,
-                    cameraAuth = AccountAuth.LOGIN,
-                    cameraAccountError = null
+                    upgradeDialogOpen = true,
+                    upgradeHasGuest = saved?.kind == TuyaAccountKind.TEMPORARY,
+                    upgradeForStrongBindDevice = true,
+                    upgradeMode = UpgradeAccountMode.EXISTING,
+                    upgradeEmail = "",
+                    upgradePassword = "",
+                    upgradeVerificationCode = "",
+                    upgradeCodeSent = false,
+                    sendingUpgradeCode = false,
+                    upgradingAccount = false,
+                    upgradeProgress = null,
+                    upgradeError = null,
+                    crossRegionConflict = null
                 )
             }
-            return
-        }
-        if (sessionIsCamera) {
-            switchToGeneratedAccount { startBleActivation(device) }
             return
         }
         startBleActivation(device)
     }
 
-    fun updateCameraEmail(value: String) = update {
-        copy(cameraEmail = value, cameraCodeSent = false, cameraAccountError = null)
+    /** Opens the account upgrade/sign-in dialog from Settings. */
+    fun openAccountUpgradeDialog() {
+        val saved = store.loadTuyaAccount()
+        check(saved?.kind != TuyaAccountKind.USER) { "A registered user account is already saved" }
+        pendingUpgradeDevice = null
+        update {
+            copy(
+                upgradeDialogOpen = true,
+                upgradeHasGuest = saved?.kind == TuyaAccountKind.TEMPORARY,
+                upgradeForStrongBindDevice = false,
+                upgradeMode = UpgradeAccountMode.EXISTING,
+                upgradeEmail = "",
+                upgradePassword = "",
+                upgradeVerificationCode = "",
+                upgradeCodeSent = false,
+                sendingUpgradeCode = false,
+                upgradingAccount = false,
+                upgradeProgress = null,
+                upgradeError = null,
+                crossRegionConflict = null
+            )
+        }
     }
 
-    fun updateCameraAuth(value: AccountAuth) = update {
-        copy(cameraAuth = value, cameraAccountError = null)
+    fun updateUpgradeEmail(value: String) = update {
+        copy(upgradeEmail = value, upgradeCodeSent = false, upgradeError = null, crossRegionConflict = null)
     }
 
-    fun updateCameraPassword(value: String) = update { copy(cameraPassword = value, cameraAccountError = null) }
-
-    fun updateCameraVerificationCode(value: String) = update {
-        copy(cameraVerificationCode = value, cameraAccountError = null)
+    fun updateUpgradeMode(value: UpgradeAccountMode) = update {
+        copy(upgradeMode = value, upgradeError = null, crossRegionConflict = null)
     }
 
-    fun sendCameraVerificationCode() {
-        if (current.preparingCameraAccount || current.sendingCameraCode) return
-        val email = current.cameraEmail.trim()
+    fun updateUpgradePassword(value: String) = update {
+        copy(upgradePassword = value, upgradeError = null, crossRegionConflict = null)
+    }
+
+    fun updateUpgradeVerificationCode(value: String) = update {
+        copy(upgradeVerificationCode = value, upgradeError = null)
+    }
+
+    fun sendUpgradeVerificationCode() {
+        if (current.upgradingAccount || current.sendingUpgradeCode) return
+        val email = current.upgradeEmail.trim()
         if (!email.contains("@")) {
-            update { copy(cameraAccountError = "Enter an email address first.") }
+            update { copy(upgradeError = "Enter an email address first.") }
             return
         }
-        update { copy(sendingCameraCode = true, cameraAccountError = null) }
+        update { copy(sendingUpgradeCode = true, upgradeError = null) }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    sdkLock.withLock { accountRepository.sendRegistrationCode(email, NEW_ACCOUNT_COUNTRY_CODE) }
+                    sdkLock.withLock { accountRepository.sendGuestUpgradeCode(email) }
                 }
             } catch (e: TuyaSdkException) {
                 update {
                     copy(
-                        sendingCameraCode = false,
-                        cameraAccountError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, *accountSecrets())
+                        sendingUpgradeCode = false,
+                        upgradeError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, *accountSecrets())
                     )
                 }
                 return@launch
             }
-            update { copy(sendingCameraCode = false, cameraCodeSent = true) }
+            update { copy(sendingUpgradeCode = false, upgradeCodeSent = true) }
         }
     }
 
-    fun dismissCameraAccount() {
-        if (current.preparingCameraAccount || current.sendingCameraCode) return
+    fun switchToCreateNewAccountFromConflict() = update {
+        copy(
+            crossRegionConflict = null,
+            upgradeMode = UpgradeAccountMode.NEW,
+            upgradeCodeSent = false,
+            upgradeVerificationCode = "",
+            upgradeError = null
+        )
+    }
+
+    fun dismissUpgradeDialog() {
+        if (current.upgradingAccount || current.sendingUpgradeCode) return
+        pendingUpgradeDevice = null
         update {
             copy(
-                cameraAccountDevice = null,
-                cameraEmail = "",
-                cameraPassword = "",
-                cameraVerificationCode = "",
-                cameraCodeSent = false,
-                cameraAccountError = null
+                upgradeDialogOpen = false,
+                upgradeEmail = "",
+                upgradePassword = "",
+                upgradeVerificationCode = "",
+                upgradeCodeSent = false,
+                upgradeProgress = null,
+                upgradeError = null,
+                crossRegionConflict = null
             )
         }
-        // A failed camera attempt or region clear leaves activation unprepared; re-prepare so Scan again works.
-        if (!current.activationReady || (pairingAccount != null && lastSignedInTuyaUid != pairingAccount?.uid)) {
+        if (current.stage == PairStage.NEARBY && (!current.activationReady || (pairingAccount != null && lastSignedInTuyaUid != pairingAccount?.uid))) {
             prepareActivation()
         }
     }
 
-    fun confirmCameraAccount() {
-        if (current.preparingCameraAccount || current.sendingCameraCode) return
-        val device = checkNotNull(current.cameraAccountDevice) { "No camera is waiting for an account" }
-        val email = current.cameraEmail.trim()
-        val password = current.cameraPassword
+    fun confirmUpgradeAccount(onAccountChanged: () -> Unit, forceCrossRegion: Boolean = false) {
+        if (current.upgradingAccount || current.sendingUpgradeCode) return
+        val email = current.upgradeEmail.trim()
+        val password = current.upgradePassword
         if (!email.contains("@") || password.isBlank()) {
-            update { copy(cameraAccountError = "Enter an email address and a password.") }
+            update { copy(upgradeError = "Enter an email address and password.") }
             return
         }
-        if (current.cameraAuth == AccountAuth.REGISTER) {
-            val code = current.cameraVerificationCode.trim()
+        if (current.upgradeMode == UpgradeAccountMode.NEW) {
+            val code = current.upgradeVerificationCode.trim()
             if (code.isEmpty()) {
-                update { copy(cameraAccountError = "Send and enter the verification code from your email.") }
+                update { copy(upgradeError = "Send and enter the verification code from your email.") }
                 return
             }
-            prepareCameraAccount(
-                TuyaAccount(email, password, NEW_ACCOUNT_COUNTRY_CODE),
-                device,
-                isNew = true,
-                auth = AccountAuth.REGISTER,
-                verificationCode = code
-            )
-            return
-        }
-        // An existing account can live in any data center; probing finds it before activation signs in there.
-        update { copy(preparingCameraAccount = true, cameraAccountError = null) }
-        viewModelScope.launch {
-            val account = try {
-                withContext(Dispatchers.IO) { sdkLock.withLock { accountRepository.signInExisting(email, password) } }
-            } catch (e: TuyaSdkException) {
-                update {
-                    copy(preparingCameraAccount = false, cameraAccountError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, password, *accountSecrets()))
-                }
-                return@launch
-            }
-            prepareCameraAccount(account, device, isNew = true, auth = AccountAuth.LOGIN)
-        }
-    }
-
-    // New credentials are persisted only after the account signed in and the session is ready.
-    private fun prepareCameraAccount(
-        account: TuyaAccount,
-        device: TuyaBleDevice,
-        isNew: Boolean,
-        auth: AccountAuth,
-        verificationCode: String? = null
-    ) {
-        sessionIsCamera = true
-        pendingCameraDevice = device
-        pendingCameraAccount = account
-        pendingAfterReady = { readyAccount ->
+            update { copy(upgradingAccount = true, upgradeProgress = "Upgrading your temporary account…", upgradeError = null) }
             viewModelScope.launch {
-                if (isNew) {
-                    // preparingCameraAccount and the pending camera stay set while saving, so Back and taps stay blocked.
-                    withContext(Dispatchers.IO) { store.saveCameraAccount(readyAccount) }
+                try {
+                    withContext(Dispatchers.IO) {
+                        sdkLock.withLock { accountRepository.upgradeGuestToEmail(email, password, code) }
+                    }
+                } catch (e: TuyaSdkException) {
+                    update {
+                        copy(
+                            upgradingAccount = false,
+                            upgradeProgress = null,
+                            upgradeError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, password, *accountSecrets())
+                        )
+                    }
+                    return@launch
                 }
-                if (pendingCameraDevice === device && pendingCameraAccount === account &&
-                    current.preparingCameraAccount && current.stage == PairStage.NEARBY
-                ) {
-                    markSessionReady()
-                    startBleActivation(device)
-                }
+                finishAccountSwitch(onAccountChanged)
             }
-        }
-        update {
-            copy(
-                preparingCameraAccount = true,
-                cameraAccountError = null,
-                activationReady = false,
-                hotspotStatus = HotspotStatus.PREPARING,
-                hotspotMessage = "Switching to the camera account…",
-                hotspotError = null
-            )
-        }
-        pairingAccount = account
-        runPrepare(account, auth, verificationCode)
-    }
-
-    private fun markSessionReady() {
-        pendingCameraDevice = null
-        pendingCameraAccount = null
-        update {
-            copy(
-                hotspotStatus = HotspotStatus.READY,
-                activationReady = true,
-                cameraAccountDevice = null,
-                cameraEmail = "",
-                cameraPassword = "",
-                cameraVerificationCode = "",
-                cameraCodeSent = false,
-                sendingCameraCode = false,
-                cameraAccountError = null,
-                preparingCameraAccount = false
-            )
-        }
-    }
-
-    private fun switchToGeneratedAccount(action: () -> Unit) {
-        sessionIsCamera = false
-        pendingCameraDevice = null
-        pendingCameraAccount = null
-        pendingAfterReady = {
-            markSessionReady()
-            action()
-        }
-        update {
-            copy(
-                preparingCameraAccount = true,
-                activationReady = false,
-                hotspotStatus = HotspotStatus.PREPARING,
-                hotspotMessage = "Switching back to the generated account…",
-                hotspotError = null
-            )
-        }
-        withConfirmedRegions {
-            pairingAccount = null
-            runPrepare(null, AccountAuth.TEMPORARY)
-        }
-    }
-
-    // Accounts saved before codes were stored per account need their real data center confirmed once.
-    private fun withConfirmedRegions(action: () -> Unit) {
-        if (!accountRepository.hasGuessedRegions()) {
-            action()
             return
         }
-        update { copy(hotspotMessage = "Finding the Tuya data center of your saved accounts…") }
+
+        val progressText = if (forceCrossRegion) {
+            "Switching to your existing account…"
+        } else if (current.upgradeHasGuest) {
+            "Signing in and checking devices to move…"
+        } else {
+            "Signing in…"
+        }
+        update { copy(upgradingAccount = true, upgradeProgress = progressText, upgradeError = null, crossRegionConflict = null) }
         viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { sdkLock.withLock { accountRepository.confirmGuessedRegions() } }
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    sdkLock.withLock { accountRepository.switchToExistingAccount(email, password, forceCrossRegion) }
+                }
             } catch (e: TuyaSdkException) {
                 update {
                     copy(
-                        hotspotStatus = HotspotStatus.ERROR,
-                        hotspotMessage = null,
-                        hotspotError = sanitizeError(checkNotNull(e.message), current.settings, current.activatedDevice, *accountSecrets())
+                        upgradingAccount = false,
+                        upgradeProgress = null,
+                        upgradeError = sanitizeError(checkNotNull(e.message), settings, activatedDevice, password, *accountSecrets())
                     )
                 }
                 return@launch
             }
-            action()
+            when (outcome) {
+                is AccountSwitchOutcome.CrossRegionConflict -> update {
+                    copy(upgradingAccount = false, upgradeProgress = null, crossRegionConflict = outcome)
+                }
+                is AccountSwitchOutcome.Switched -> finishAccountSwitch(onAccountChanged)
+            }
+        }
+    }
+
+    private fun finishAccountSwitch(onAccountChanged: () -> Unit) {
+        val device = pendingUpgradeDevice
+        pendingUpgradeDevice = null
+        update {
+            copy(
+                upgradeDialogOpen = false,
+                upgradeEmail = "",
+                upgradePassword = "",
+                upgradeVerificationCode = "",
+                upgradeCodeSent = false,
+                sendingUpgradeCode = false,
+                upgradingAccount = false,
+                upgradeProgress = null,
+                upgradeError = null,
+                crossRegionConflict = null,
+                sessionDeviceNames = emptyMap()
+            )
+        }
+        onAccountChanged()
+        if (device != null && current.stage == PairStage.NEARBY) {
+            pendingAfterReady = {
+                update { copy(hotspotStatus = HotspotStatus.READY, activationReady = true) }
+                startBleActivation(device)
+            }
+            update {
+                copy(
+                    activationReady = false,
+                    hotspotStatus = HotspotStatus.PREPARING,
+                    hotspotMessage = "Preparing pairing on your account…",
+                    hotspotError = null
+                )
+            }
+            runPrepare()
+        } else if (current.stage == PairStage.NEARBY) {
+            prepareActivation()
         }
     }
 
@@ -995,16 +1062,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun connectToHotspot(ssid: String) {
-        if (current.preparingCameraAccount) return
+        if (current.upgradingAccount) return
         check(current.activationReady) { "Activation is not ready" }
         check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             "Automatic hotspot connection requires Android 10"
         }
         require(ssid.isNotBlank()) { "Hotspot SSID is required" }
-        if (sessionIsCamera) {
-            switchToGeneratedAccount { connectToHotspot(ssid) }
-            return
-        }
         update {
             copy(
                 pairingKey = ssid,
@@ -1020,12 +1083,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun startManualActivation() {
-        if (current.preparingCameraAccount) return
+        if (current.upgradingAccount) return
         check(current.activationReady) { "Activation is not ready" }
-        if (sessionIsCamera) {
-            switchToGeneratedAccount { startManualActivation() }
-            return
-        }
         update {
             copy(
                 stage = PairStage.PAIRING,
@@ -1358,7 +1417,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 update { copy(savingDeviceName = false, deviceNameError = e.message) }
                 return@launch
             }
-            update { copy(namingDevice = null, savingDeviceName = false, sessionDeviceNames = sessionDeviceNames + name) }
+            update {
+                copy(
+                    namingDevice = null,
+                    savingDeviceName = false,
+                    sessionDeviceNames = sessionDeviceNames + (device.deviceId to name)
+                )
+            }
             importDevice(device.copy(name = name))
         }
     }
@@ -1367,7 +1432,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     fun keepDeviceName() {
         val device = checkNotNull(current.namingDevice) { "No paired device is waiting for a name" }
         check(!current.savingDeviceName) { "The device name is being saved" }
-        update { copy(namingDevice = null, deviceNameError = null, sessionDeviceNames = sessionDeviceNames + device.name) }
+        update {
+            copy(
+                namingDevice = null,
+                deviceNameError = null,
+                sessionDeviceNames = sessionDeviceNames + (device.deviceId to device.name)
+            )
+        }
         importDevice(device)
     }
 
@@ -1781,8 +1852,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
     // DP commands are rejected with PERMISSION_DENIED or 11002 unless the signed-in user owns and has loaded the camera.
     private suspend fun signInToCamera(deviceId: String) {
-        val account = store.loadCameraAccount()
-            ?: throw CameraOnvifException("Tuya account", "No camera account is saved, so the camera's settings can't be changed.")
+        val account = store.loadTuyaAccount()?.account
+            ?: throw CameraOnvifException("Tuya account", "No Tuya account is saved, so the camera's settings can't be changed.")
         try {
             sdkLock.withLock { accountRepository.ensureDeviceLoaded(account, deviceId) }
         } catch (e: TuyaSdkException) {
@@ -2185,10 +2256,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /** The saved Tuya account the open device belongs to. */
-    fun deviceOwner(): com.emi.tuyeasie.data.SavedTuyaAccount {
-        val account = checkNotNull(deviceAccount) { "No Tuya account owns this device session" }
-        return accountRepository.savedAccounts().single { it.account == account }
-    }
+    fun deviceOwner(): com.emi.tuyeasie.data.SavedTuyaAccount =
+        checkNotNull(accountRepository.savedAccount()) { "No Tuya account is saved" }
 
     fun openIntegration(key: String, open: (String) -> Unit) {
         val option = current.integrationOptions.single { it.key == key }
@@ -2271,7 +2340,11 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 withContext(Dispatchers.IO) { sdkLock.withLock { accountRepository.renameDevice(account, device.deviceId, name) } }
                 update {
                     val open = activatedDevice
-                    if (open == null || open.deviceId != device.deviceId) this else copy(activatedDevice = open.copy(name = name))
+                    val updatedNames = if (device.deviceId in sessionDeviceNames) sessionDeviceNames + (device.deviceId to name) else sessionDeviceNames
+                    copy(
+                        activatedDevice = if (open != null && open.deviceId == device.deviceId) open.copy(name = name) else open,
+                        sessionDeviceNames = updatedNames
+                    )
                 }
                 onRenamed()
                 val notice = if (titles.isEmpty() || !homeAssistantConfigured) "Renamed." else try {
@@ -2354,10 +2427,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun accountSecrets(): Array<String?> = arrayOf(
-        store.loadExistingTuyaAccount()?.password,
-        store.loadCameraAccount()?.password,
-        pendingCameraAccount?.password,
-        current.cameraPassword
+        store.loadTuyaAccount()?.account?.password,
+        current.setupTuyaPassword,
+        current.upgradePassword
     )
 
     private fun normalizedSettings() = current.settings.copy(

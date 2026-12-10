@@ -23,7 +23,7 @@ class SettingsFileException(message: String) : Exception(message)
  * Without one the app-wide key is used, which anyone with the APK can extract.
  */
 class SettingsBackup(private val store: SecureSettingsStore) {
-    fun export(passphrase: String?, accounts: List<SavedTuyaAccount>): String {
+    fun export(passphrase: String?, account: SavedTuyaAccount?): String {
         val random = SecureRandom()
         val encoder = Base64.getEncoder()
         val (key, encryption) = if (passphrase != null) {
@@ -47,17 +47,18 @@ class SettingsBackup(private val store: SecureSettingsStore) {
             })).put("mac", it.mac ?: JSONObject.NULL).put("tuyaLan", it.tuyaLan)
         } ?: JSONObject.NULL
         val settings = store.loadSettings()
+        val accountJson = account?.let { saved ->
+            val userJson = if (saved.kind == TuyaAccountKind.TEMPORARY) store.loadTuyaUserJson()?.let(::seal) else null
+            JSONObject().put("kind", saved.kind.name).put("username", saved.account.uid)
+                .put("password", seal(saved.account.password)).put("countryCode", saved.account.countryCode)
+                .put("userJson", userJson ?: JSONObject.NULL)
+        }
         return JSONObject()
             .put("format", FORMAT)
             .put("version", VERSION)
             .put("createdAt", Instant.now().toString())
             .put("encryption", encryption)
-            .put("accounts", JSONArray(accounts.map { account ->
-                val userJson = if (account.kind == TuyaAccountKind.TEMPORARY) store.loadTuyaUserJson()?.let(::seal) else null
-                JSONObject().put("kind", account.kind.name).put("username", account.account.uid)
-                    .put("password", seal(account.account.password)).put("countryCode", account.account.countryCode)
-                    .put("userJson", userJson ?: JSONObject.NULL)
-            }))
+            .put("account", accountJson ?: JSONObject.NULL)
             .put("settings", JSONObject().put("hassUrl", settings.hassUrl)
                 .put("adminToken", seal(settings.adminToken)).put("countryCode", settings.countryCode)
                 .put("homeWifiSsid", settings.homeWifiSsid).put("homeWifiPassword", seal(settings.homeWifiPassword)))
@@ -109,18 +110,14 @@ class SettingsBackup(private val store: SecureSettingsStore) {
                 homeWifiSsid = saved.getString("homeWifiSsid"),
                 homeWifiPassword = open(saved.getJSONObject("homeWifiPassword"))
             )
-            // Format 3 kept no per-account code; its accounts signed in with the exporting phone's locale,
-            // which is what settings.countryCode recorded.
-            val legacyFormat = root.getInt("version") == LEGACY_VERSION
-            val accounts = root.getJSONArray("accounts").objects().map {
+            val accountEntry = if (root.isNull("account")) null else root.getJSONObject("account").let {
                 val kind = TuyaAccountKind.valueOf(it.getString("kind"))
-                val countryCode = if (legacyFormat) settings.countryCode else it.getString("countryCode")
-                val account = TuyaAccount(it.getString("username"), open(it.getJSONObject("password")), countryCode)
+                val account = TuyaAccount(it.getString("username"), open(it.getJSONObject("password")), it.getString("countryCode"))
                 val userJson = if (it.has("userJson") && !it.isNull("userJson")) open(it.getJSONObject("userJson")) else null
-                if (kind == TuyaAccountKind.TEMPORARY && account.password.isEmpty() && userJson == null) {
+                if (kind == TuyaAccountKind.TEMPORARY && userJson == null) {
                     throw SettingsFileException("The settings file has no Tuya session for the temporary account.")
                 }
-                Triple(kind, account, userJson)
+                SavedTuyaAccount(kind, account) to userJson
             }
             val devices = root.getJSONArray("devices").objects().map { device ->
                 val capabilities = if (device.isNull("capabilities")) null else device.getJSONObject("capabilities").let { caps ->
@@ -159,12 +156,11 @@ class SettingsBackup(private val store: SecureSettingsStore) {
             }
             return@read {
                 store.saveSettings(settings)
-                accounts.forEach { (kind, account, userJson) ->
-                    when (kind) {
-                        TuyaAccountKind.TEMPORARY -> store.saveGeneratedTuyaAccount(account, userJson)
-                        TuyaAccountKind.USER -> store.saveCameraAccount(account)
-                    }
-                    if (legacyFormat) store.markRegionGuessed(kind)
+                if (settings.homeWifiSsid.isNotBlank()) store.markSetupCompleted()
+                if (accountEntry != null) {
+                    store.saveTuyaAccount(accountEntry.first, accountEntry.second)
+                } else {
+                    store.deleteTuyaAccount()
                 }
                 devices.forEach { (deviceId, capabilities, integrations) ->
                     if (capabilities != null) store.saveCapabilities(deviceId, capabilities)
@@ -180,7 +176,7 @@ class SettingsBackup(private val store: SecureSettingsStore) {
         val root = JSONObject(json)
         if (root.optString("format") != FORMAT) throw SettingsFileException("This is not a Tuyeasie settings file.")
         val version = root.getInt("version")
-        if (version !in LEGACY_VERSION..VERSION) {
+        if (version != VERSION) {
             throw SettingsFileException("This file is in format $version, and this version of Tuyeasie reads format $VERSION. Export it again with the same version.")
         }
         return root
@@ -201,8 +197,7 @@ class SettingsBackup(private val store: SecureSettingsStore) {
 
     private companion object {
         const val FORMAT = "tuyeasie-backup"
-        const val VERSION = 5
-        const val LEGACY_VERSION = 3
+        const val VERSION = 6
         const val CIPHER = "AES/GCM/NoPadding"
         const val KDF = "PBKDF2WithHmacSHA256"
         const val PBKDF2_ITERATIONS = 210_000

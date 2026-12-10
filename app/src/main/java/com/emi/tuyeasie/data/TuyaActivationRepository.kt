@@ -27,8 +27,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
-enum class AccountAuth { LOGIN, REGISTER, TEMPORARY }
-
 class TuyaActivationRepository(context: Context, private val store: SecureSettingsStore) {
     interface Listener {
         fun onProgress(message: String)
@@ -38,6 +36,7 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
         fun onFailure(stage: String, code: String, message: String)
     }
 
+    private val rawContext = context.applicationContext
     private val appContext = (context.applicationContext as TuyeasieApplication).tuyaContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var operationGeneration = 0
@@ -53,14 +52,13 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
     var listener: Listener? = null
 
     /** Runs `prepare` to completion so `tuyaSdkLock` is never released while Tuya SDK login/token requests are in flight. */
-    suspend fun prepareSuspended(account: TuyaAccount?, auth: AccountAuth, verificationCode: String? = null) =
-        withContext(NonCancellable) {
-            suspendCancellableCoroutine<Unit> { cont ->
-                finishPrepare()
-                prepareContinuation = cont
-                prepare(account, auth, verificationCode)
-            }
+    suspend fun prepareSuspended() = withContext(NonCancellable) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            finishPrepare()
+            prepareContinuation = cont
+            prepare()
         }
+    }
 
     private fun finishPrepare() {
         val cont = prepareContinuation ?: return
@@ -68,102 +66,75 @@ class TuyaActivationRepository(context: Context, private val store: SecureSettin
         if (cont.isActive) cont.resume(Unit)
     }
 
-    fun prepare(account: TuyaAccount?, auth: AccountAuth, verificationCode: String? = null) {
+    fun prepare() {
         stopActivator()
         activationToken = null
         homeId = null
         preparedAccount = null
         val generation = ++operationGeneration
         progress(generation, "Signing in to the Tuya account…")
-        signIn(generation, account, auth, verificationCode)
+        signIn(generation)
     }
 
-    private fun loginCallback(generation: Int, account: TuyaAccount) = object : ILoginCallback {
-        override fun onSuccess(user: User) = onCurrent(generation) {
-            preparedAccount = account
-            lastSignedInTuyaUid = account.uid
-            queryHomes(generation)
-        }
-
-        override fun onError(code: String, error: String) = onCurrent(generation) {
-            failure("Tuya account sign-in", code, error)
-        }
-    }
-
-    private fun signIn(generation: Int, account: TuyaAccount?, auth: AccountAuth, verificationCode: String?) {
+    private fun signIn(generation: Int) {
         val user = ThingHomeSdk.getUserInstance()
-        when (auth) {
-            AccountAuth.LOGIN -> {
-                val target = checkNotNull(account) { "Account is required for LOGIN" }
-                clearSessionLocally()
-                user.loginWithEmail(target.countryCode, target.uid, target.password, loginCallback(generation, target))
-            }
-            AccountAuth.REGISTER -> {
-                val target = checkNotNull(account) { "Account is required for REGISTER" }
-                val code = checkNotNull(verificationCode) { "Verification code is required for REGISTER" }
-                clearSessionLocally()
-                user.registerAccountWithEmail(
-                    target.countryCode,
-                    target.uid,
-                    target.password,
-                    code,
-                    object : IRegisterCallback {
-                        override fun onSuccess(registeredUser: User) = onCurrent(generation) {
-                            val confirmed = target.copy(
-                                countryCode = checkNotNull(registeredUser.phoneCode) { "Registered Tuya user has no country code" }
-                            )
-                            preparedAccount = confirmed
-                            lastSignedInTuyaUid = confirmed.uid
-                            queryHomes(generation)
-                        }
-
-                        override fun onError(code: String, error: String) = onCurrent(generation) {
-                            failure("Tuya account registration", code, error)
-                        }
-                    }
-                )
-            }
-            // A guest registers with no email or password; loginSuccess() restores its saved User JSON without a
-            // cloud login. Legacy temporary accounts saved with a uid/password still sign in with loginWithUid.
-            AccountAuth.TEMPORARY -> {
-                val existing = store.loadExistingTuyaAccount()
-                val savedJson = store.loadTuyaUserJson()
-                if (savedJson != null) {
-                    val target = checkNotNull(existing) { "Saved guest session has no account record" }
-                    restoreGuestSession(savedJson)
-                    onCurrent(generation) {
-                        preparedAccount = target
-                        lastSignedInTuyaUid = target.uid
-                        queryHomes(generation)
-                    }
-                    return
+        val saved = store.loadTuyaAccount()
+        if (saved == null) {
+            clearSessionLocally()
+            // Register the temporary guest in the phone's region so it shares a data center with any existing Tuya account.
+            val countryCode = CountryCodeProvider.current(rawContext)
+            user.touristRegisterAndLogin(countryCode, object : IRegisterCallback {
+                override fun onSuccess(registeredUser: User) = onCurrent(generation) {
+                    val json = JSON.toJSONString(registeredUser)
+                    val guest = TuyaAccount(
+                        uid = checkNotNull(registeredUser.uid) { "Registered guest has no uid" },
+                        password = "",
+                        countryCode = checkNotNull(registeredUser.phoneCode) { "Registered guest has no country code" }
+                    )
+                    store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.TEMPORARY, guest), json)
+                    preparedAccount = guest
+                    lastSignedInTuyaUid = guest.uid
+                    queryHomes(generation)
                 }
-                if (existing != null) {
-                    clearSessionLocally()
-                    user.loginWithUid(existing.countryCode, existing.uid, existing.password, loginCallback(generation, existing))
-                    return
-                }
-                clearSessionLocally()
-                user.touristRegisterAndLogin(NEW_ACCOUNT_COUNTRY_CODE, object : IRegisterCallback {
-                    override fun onSuccess(registeredUser: User) = onCurrent(generation) {
-                        val json = JSON.toJSONString(registeredUser)
-                        val guest = TuyaAccount(
-                            uid = checkNotNull(registeredUser.uid) { "Registered guest has no uid" },
-                            password = "",
-                            countryCode = checkNotNull(registeredUser.phoneCode) { "Registered guest has no country code" }
-                        )
-                        store.saveGeneratedTuyaAccount(guest, json)
-                        preparedAccount = guest
-                        lastSignedInTuyaUid = guest.uid
-                        queryHomes(generation)
-                    }
 
-                    override fun onError(code: String, error: String) = onCurrent(generation) {
-                        failure("Tuya account registration", code, error)
-                    }
-                })
-            }
+                override fun onError(code: String, error: String) = onCurrent(generation) {
+                    failure("Tuya account registration", code, error)
+                }
+            })
+            return
         }
+
+        val account = saved.account
+        if (saved.kind == TuyaAccountKind.TEMPORARY) {
+            val savedJson = checkNotNull(store.loadTuyaUserJson()) { "Saved temporary account has no guest session" }
+            restoreUserSession(savedJson)
+            onCurrent(generation) {
+                preparedAccount = account
+                lastSignedInTuyaUid = account.uid
+                queryHomes(generation)
+            }
+            return
+        }
+
+        if (user.isLogin && lastSignedInTuyaUid == account.uid) {
+            onCurrent(generation) {
+                preparedAccount = account
+                queryHomes(generation)
+            }
+            return
+        }
+        clearSessionLocally()
+        user.loginWithEmail(account.countryCode, account.uid, account.password, object : ILoginCallback {
+            override fun onSuccess(loggedIn: User) = onCurrent(generation) {
+                preparedAccount = account
+                lastSignedInTuyaUid = account.uid
+                queryHomes(generation)
+            }
+
+            override fun onError(code: String, error: String) = onCurrent(generation) {
+                failure("Tuya account sign-in", code, error)
+            }
+        })
     }
 
     fun startActivation(settings: AppSettings) {

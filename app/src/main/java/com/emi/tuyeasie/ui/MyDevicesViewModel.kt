@@ -48,14 +48,9 @@ sealed interface MyDevicesConfirmation {
 }
 
 data class MyDevicesUiState(
-    val accounts: List<AccountDevicesState> = emptyList(),
-    val addDialogOpen: Boolean = false,
-    val addEmail: String = "",
-    val addPassword: String = "",
-    val adding: Boolean = false,
-    val addError: String? = null,
+    val account: AccountDevicesState? = null,
     val confirmation: MyDevicesConfirmation? = null,
-    // True from the start of a refresh until every account is loaded and duplicate names are numbered.
+    // True from the start of a refresh until the account is loaded and duplicate names are numbered.
     val refreshing: Boolean = false,
     // Devices absent here were never scanned or had no open port, so there is nothing to try.
     val online: Map<String, Boolean> = emptyMap(),
@@ -121,36 +116,24 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<MyDevicesUiState> = _uiState.asStateFlow()
 
     init {
-        // Load cached accounts/devices without touching ThingHomeSdk so Pair tab keeps its session on startup.
-        val saved = repository.savedAccounts()
-        _uiState.update { state ->
-            state.copy(
-                accounts = saved.map { account ->
-                    AccountDevicesState(
-                        account,
-                        store.loadDataCenter(account.account.uid),
-                        loading = false,
-                        devices = store.loadCachedDevices(account.account.uid)
-                    )
-                }
-            )
-        }
+        // Load cached account/devices without touching ThingHomeSdk so Pair tab keeps its session on startup.
+        reloadSavedAccount()
     }
 
-    /** Syncs saved accounts from storage without touching ThingHomeSdk (e.g. after Pair tab resets a guest account). */
-    fun reloadSavedAccounts() {
-        val saved = repository.savedAccounts()
-        val existingByAccount = _uiState.value.accounts.associateBy { it.saved }
+    /** Syncs the saved account from storage without touching ThingHomeSdk (e.g. after Pair tab upgrades or resets it). */
+    fun reloadSavedAccount() {
+        val saved = repository.savedAccount()
+        val existing = _uiState.value.account
         _uiState.update { state ->
             state.copy(
-                accounts = saved.map { account ->
-                    existingByAccount[account]?.copy(dataCenter = store.loadDataCenter(account.account.uid))
-                        ?: AccountDevicesState(
-                            account,
-                            store.loadDataCenter(account.account.uid),
-                            loading = false,
-                            devices = store.loadCachedDevices(account.account.uid)
-                        )
+                account = saved?.let {
+                    if (existing?.saved == it) existing.copy(dataCenter = store.loadDataCenter(it.account.uid))
+                    else AccountDevicesState(
+                        it,
+                        store.loadDataCenter(it.account.uid),
+                        loading = false,
+                        devices = store.loadCachedDevices(it.account.uid)
+                    )
                 }
             )
         }
@@ -159,25 +142,25 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     fun refresh() {
         // Don't interrupt an already-running refresh (for example switching to Devices right after app launch).
         if (refreshJob?.isActive == true) return
-        val saved = repository.savedAccounts()
-        val existingByAccount = _uiState.value.accounts.associateBy { it.saved }
+        val saved = repository.savedAccount()
+        val existing = _uiState.value.account
         _uiState.update { state ->
             state.copy(
-                accounts = saved.map { account ->
-                    val cached = existingByAccount[account]?.devices
-                        ?: store.loadCachedDevices(account.account.uid)
-                    AccountDevicesState(account, store.loadDataCenter(account.account.uid), loading = true, devices = cached)
+                account = saved?.let {
+                    val cached = if (existing?.saved == it) existing.devices else store.loadCachedDevices(it.account.uid)
+                    AccountDevicesState(it, store.loadDataCenter(it.account.uid), loading = true, devices = cached)
                 },
-                refreshing = true,
+                refreshing = saved != null,
                 actionError = null
             )
         }
+        if (saved == null) return
         // A newer refresh replaces one still running, so the list never settles on the older answer.
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             // The cached list is checked right away; signing in to Tuya takes seconds.
             val cached = launch { checkOnline() }
-            saved.forEach { loadDevices(it) }
+            loadDevices(saved)
             saveNumberedNames()
             _uiState.update { it.copy(refreshing = false) }
             cached.join()
@@ -186,7 +169,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun checkOnline() {
-        val ids = _uiState.value.accounts.flatMap { it.devices.orEmpty() }.map { it.deviceId }
+        val ids = _uiState.value.account?.devices.orEmpty().map { it.deviceId }
         val checked = coroutineScope {
             ids.map { id -> async { id to PortScanner.isOnline(withContext(Dispatchers.IO) { store.loadNetworkReport(id) }) } }.awaitAll()
         }
@@ -195,12 +178,12 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Saved to Tuya once, so a device paired later can never shift the numbers of the ones already there.
     private suspend fun saveNumberedNames() {
-        val accounts = _uiState.value.accounts
+        val entry = _uiState.value.account ?: return
         // A failed account shows its cached list, which may no longer match Tuya.
-        if (accounts.any { it.error != null }) return
-        val owners = accounts.flatMap { entry -> entry.devices.orEmpty().map { it to entry.saved } }
-        val names = numberedDuplicateNames(owners.map { it.first })
-        for ((device, saved) in owners) {
+        if (entry.error != null) return
+        val saved = entry.saved
+        val names = numberedDuplicateNames(entry.devices.orEmpty())
+        for (device in entry.devices.orEmpty()) {
             val name = names[device.deviceId] ?: continue
             try {
                 sdkLock.withLock { repository.renameDevice(saved.account, device.deviceId, name) }
@@ -209,7 +192,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
                 return
             }
             val renamed = device.copy(name = name, activated = device.activated.copy(name = name))
-            val devices = checkNotNull(_uiState.value.accounts.single { it.saved == saved }.devices)
+            val devices = checkNotNull(_uiState.value.account?.devices)
                 .map { if (it.deviceId == device.deviceId) renamed else it }
             updateAccount(saved) { it.copy(devices = devices) }
             val titles = withContext(Dispatchers.IO) {
@@ -232,8 +215,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
                     repository.listDevices(saved.account)
                 } catch (e: TuyaSdkException) {
                     // 102 and session-expired errors can come from a stale cached session; re-login once when possible.
-                    val isGuest = saved.kind == TuyaAccountKind.TEMPORARY && store.loadTuyaUserJson() != null
-                    val retryable = e.code == "102" || (!isGuest && isSessionExpiredError(e.code))
+                    val retryable = e.code == "102" || (saved.kind == TuyaAccountKind.USER && isSessionExpiredError(e.code))
                     if (!retryable) throw e
                     repository.listDevices(saved.account, forceRefresh = true)
                 }
@@ -244,8 +226,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
             Result.failure(e)
         }
         val failure = result.exceptionOrNull() as? TuyaSdkException
-        val expired = failure != null && saved.kind == TuyaAccountKind.TEMPORARY &&
-            store.loadTuyaUserJson() != null && isSessionExpiredError(failure.code)
+        val expired = failure != null && saved.kind == TuyaAccountKind.TEMPORARY && isSessionExpiredError(failure.code)
         updateAccount(saved) {
             it.copy(
                 dataCenter = store.loadDataCenter(saved.account.uid),
@@ -259,38 +240,8 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun updateAccount(saved: SavedTuyaAccount, transform: (AccountDevicesState) -> AccountDevicesState) {
         _uiState.update { state ->
-            state.copy(accounts = state.accounts.map { if (it.saved == saved) transform(it) else it })
-        }
-    }
-
-    fun openAddAccount() = _uiState.update {
-        it.copy(addDialogOpen = true, addEmail = "", addPassword = "", addError = null)
-    }
-
-    fun dismissAddAccount() = _uiState.update { it.copy(addDialogOpen = false, addError = null) }
-
-    fun onAddEmailChange(value: String) = _uiState.update { it.copy(addEmail = value, addError = null) }
-
-    fun onAddPasswordChange(value: String) = _uiState.update { it.copy(addPassword = value, addError = null) }
-
-    fun confirmAddAccount() {
-        val state = _uiState.value
-        check(!state.adding) { "Add account already in progress" }
-        val email = state.addEmail.trim()
-        if (repository.savedAccounts().any { it.kind == TuyaAccountKind.USER }) {
-            _uiState.update { it.copy(addError = "A user account is already saved. Forget it first to switch accounts.") }
-            return
-        }
-        _uiState.update { it.copy(adding = true, addError = null) }
-        viewModelScope.launch {
-            try {
-                sdkLock.withLock { repository.addAccount(email, state.addPassword) }
-            } catch (e: TuyaSdkException) {
-                _uiState.update { it.copy(adding = false, addError = e.message) }
-                return@launch
-            }
-            _uiState.update { it.copy(adding = false, addDialogOpen = false) }
-            refresh()
+            val current = state.account
+            if (current != null && current.saved == saved) state.copy(account = transform(current)) else state
         }
     }
 
@@ -303,7 +254,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun requestForget(saved: SavedTuyaAccount) {
-        val entry = _uiState.value.accounts.single { it.saved == saved }
+        val entry = checkNotNull(_uiState.value.account?.takeIf { it.saved == saved }) { "Account ${saved.account.uid} is not active" }
         // Forgetting an active account with devices would leave them unmanageable; an expired guest session is already dead.
         check(entry.devices.isNullOrEmpty() || entry.sessionExpired) { "${saved.account.uid} still has devices" }
         _uiState.update { it.copy(confirmation = MyDevicesConfirmation.Forget(saved, entry.sessionExpired)) }
@@ -384,10 +335,10 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val passphrase = state.backupPassphrase.ifEmpty { null }
-        val accounts = repository.savedAccounts()
+        val account = repository.savedAccount()
         _uiState.update { it.copy(exportingBackup = true, backupError = null, backupExported = false) }
         viewModelScope.launch {
-            val json = withContext(Dispatchers.Default) { settingsBackup.export(passphrase, accounts) }
+            val json = withContext(Dispatchers.Default) { settingsBackup.export(passphrase, account) }
             try {
                 withContext(Dispatchers.IO) {
                     val output = checkNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt")) {

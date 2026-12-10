@@ -3,21 +3,25 @@ package com.emi.tuyeasie.data
 import android.content.Context
 import com.alibaba.fastjson.JSON
 import com.thingclips.sdk.core.PluginManager
+import com.thingclips.sdk.home.bean.InviteMessageBean
+import com.thingclips.smart.android.user.api.IBooleanCallback
 import com.thingclips.smart.android.user.api.ILoginCallback
 import com.thingclips.smart.android.user.bean.User
 import com.thingclips.smart.home.sdk.ThingHomeSdk
 import com.thingclips.smart.home.sdk.bean.HomeBean
+import com.thingclips.smart.home.sdk.bean.MemberBean
 import com.thingclips.smart.home.sdk.callback.IThingGetHomeListCallback
+import com.thingclips.smart.home.sdk.callback.IThingGetMemberListCallback
 import com.thingclips.smart.home.sdk.callback.IThingHomeResultCallback
 import com.thingclips.smart.interior.api.IThingUserPlugin
 import com.thingclips.smart.interior.callback.ILogoutSuccessListener
 import com.thingclips.smart.sdk.api.IResultCallback
+import com.thingclips.smart.sdk.api.IThingDataCallback
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class TuyaAccountKind(val label: String) {
@@ -35,6 +39,16 @@ data class TuyaManagedDevice(
     val capabilities: DeviceCapabilities,
     val activated: ActivatedDevice
 )
+
+sealed interface AccountSwitchOutcome {
+    data class Switched(val account: TuyaAccount, val movedDeviceCount: Int) : AccountSwitchOutcome
+    data class CrossRegionConflict(
+        val targetAccount: TuyaAccount,
+        val targetRegion: String,
+        val guestRegion: String,
+        val guestDeviceCount: Int
+    ) : AccountSwitchOutcome
+}
 
 class TuyaSdkException(val stage: String, val code: String, message: String) :
     RuntimeException(if (message.isBlank()) "$stage failed ($code)" else "$stage failed ($code): $message")
@@ -64,7 +78,6 @@ fun deviceCapabilities(bean: com.thingclips.smart.sdk.bean.DeviceBean): DeviceCa
 // ThingHomeSdk holds one process-wide signed-in session; every sign-in, logout, home query and prepare serializes on this.
 val tuyaSdkLock = Mutex()
 @Volatile var lastSignedInTuyaUid: String? = null
-private val regionLock = Mutex()
 private const val REGISTER_CODE_TYPE = 1
 
 fun isSessionExpiredError(code: String): Boolean =
@@ -82,8 +95,8 @@ fun clearSessionLocally() {
     lastSignedInTuyaUid = null
 }
 
-/** Restores a saved guest session locally without a cloud login. */
-fun restoreGuestSession(userJson: String) {
+/** Restores a saved SDK User JSON locally without a cloud login. */
+fun restoreUserSession(userJson: String) {
     val restored = JSON.parseObject(userJson, User::class.java)
     val user = ThingHomeSdk.getUserInstance()
     val current = if (user.isLogin) checkNotNull(user.user) { "Signed-in Tuya session has no user" } else null
@@ -96,42 +109,113 @@ fun restoreGuestSession(userJson: String) {
 class TuyaAccountRepository(context: Context, private val store: SecureSettingsStore) {
     private val appContext = context.applicationContext
 
-    fun savedAccounts(): List<SavedTuyaAccount> =
-        listOfNotNull(
-            store.loadExistingTuyaAccount()?.let { SavedTuyaAccount(TuyaAccountKind.TEMPORARY, it) },
-            store.loadCameraAccount()?.let { SavedTuyaAccount(TuyaAccountKind.USER, it) }
-        )
+    fun savedAccount(): SavedTuyaAccount? = store.loadTuyaAccount()
 
-    /** Signs in to an existing email account, finding its data center, and only then persists it as the user account. */
-    suspend fun addAccount(email: String, password: String) {
-        check(store.loadCameraAccount() == null) {
-            "A user account is already saved. Forget it first to switch accounts."
-        }
-        store.saveCameraAccount(signInExisting(email, password))
-    }
-
-    /**
-     * Finds an existing account's data center with a login that cannot register a duplicate. Tuya answers even
-     * when the request's country code points elsewhere; the returned user carries the account's real region.
-     */
-    suspend fun signInExisting(uid: String, password: String): TuyaAccount {
+    /** Signs in to an existing email account during initial setup and saves it as the single active account. */
+    suspend fun signInInitialAccount(email: String, password: String): TuyaAccount {
         clearSessionLocally()
-        val countryCode = CountryCodeProvider.current(appContext)
-        val user = if (uid.contains("@")) loginEmail(countryCode, uid, password) else loginUid(countryCode, uid, password)
-        val account = TuyaAccount(uid, password, checkNotNull(user.phoneCode) { "Signed-in Tuya user has no country code" })
+        val user = loginEmail(CountryCodeProvider.current(appContext), email, password)
+        val account = TuyaAccount(email, password, checkNotNull(user.phoneCode) { "Signed-in Tuya user has no country code" })
+        store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.USER, account))
         recordDataCenter(account)
         return account
     }
 
-    /** Sends a registration verification code (`codeType = 1`) to `email` via `thing.m.user.username.code.get` v3.0. */
-    suspend fun sendRegistrationCode(email: String, countryCode: String) = withContext(NonCancellable) {
-        // ApiParams.getSession() attaches the current user's sid even when sessionRequire=false, so clear locally first.
+    /**
+     * Switches to an existing email account as the single app account. If the active temporary guest account has
+     * paired devices in the same data center, transfers ownership of its homes to the existing account and drops
+     * the guest. If the data centers differ, returns [AccountSwitchOutcome.CrossRegionConflict] unless
+     * [forceCrossRegion] is true (in which case the guest account is dropped).
+     */
+    suspend fun switchToExistingAccount(
+        email: String,
+        password: String,
+        forceCrossRegion: Boolean = false
+    ): AccountSwitchOutcome = withContext(NonCancellable) {
+        val existing = store.loadTuyaAccount()
+        var guestJson: String? = null
+        var guestUid: String? = null
+        var guestRegion: String? = null
+        var nonEmptyHomeIds = emptyList<Long>()
+        var guestDeviceCount = 0
+
+        if (existing != null && existing.kind == TuyaAccountKind.TEMPORARY) {
+            val savedJson = checkNotNull(store.loadTuyaUserJson()) { "Saved temporary account has no guest session" }
+            restoreUserSession(savedJson)
+            guestJson = savedJson
+            guestUid = existing.account.uid
+            guestRegion = checkNotNull(ThingHomeSdk.getUserInstance().user) { "No signed-in guest user" }.domain?.regionCode
+            val homeCounts = homes().map { it.homeId to homeDetail(it.homeId).deviceList.orEmpty().size }
+            nonEmptyHomeIds = homeCounts.filter { it.second > 0 }.map { it.first }
+            guestDeviceCount = homeCounts.sumOf { it.second }
+        }
+
         clearSessionLocally()
+        val targetUser = loginEmail(CountryCodeProvider.current(appContext), email, password)
+        val targetUid = checkNotNull(targetUser.uid) { "Signed-in Tuya user has no uid" }
+        val targetAccount = TuyaAccount(
+            uid = email,
+            password = password,
+            countryCode = checkNotNull(targetUser.phoneCode) { "Signed-in Tuya user has no country code" }
+        )
+        val targetRegion = targetUser.domain?.regionCode
+
+        if (guestDeviceCount == 0) {
+            store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.USER, targetAccount))
+            recordDataCenter(targetAccount)
+            return@withContext AccountSwitchOutcome.Switched(targetAccount, movedDeviceCount = 0)
+        }
+
+        if (guestRegion != targetRegion) {
+            if (!forceCrossRegion) {
+                restoreUserSession(checkNotNull(guestJson))
+                lastSignedInTuyaUid = checkNotNull(guestUid)
+                return@withContext AccountSwitchOutcome.CrossRegionConflict(
+                    targetAccount = targetAccount,
+                    targetRegion = targetRegion.orEmpty(),
+                    guestRegion = guestRegion.orEmpty(),
+                    guestDeviceCount = guestDeviceCount
+                )
+            }
+            store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.USER, targetAccount))
+            recordDataCenter(targetAccount)
+            return@withContext AccountSwitchOutcome.Switched(targetAccount, movedDeviceCount = 0)
+        }
+
+        val targetJson = JSON.toJSONString(targetUser)
+        val activeGuestJson = checkNotNull(guestJson)
+        val activeGuestUid = checkNotNull(guestUid)
+        for (homeId in nonEmptyHomeIds) {
+            restoreUserSession(activeGuestJson)
+            val code = getInvitationCode(homeId)
+            restoreUserSession(targetJson)
+            joinHomeByInviteCode(code)
+            restoreUserSession(activeGuestJson)
+            val members = queryMemberList(homeId)
+            val targetMemberId = members.single { it.uid == targetUid }.memberId
+            val guestMemberId = members.single { it.uid == activeGuestUid }.memberId
+            transferOwner(homeId, targetMemberId)
+            removeMember(guestMemberId)
+        }
+        restoreUserSession(targetJson)
+        lastSignedInTuyaUid = targetAccount.uid
+        store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.USER, targetAccount))
+        recordDataCenter(targetAccount)
+        AccountSwitchOutcome.Switched(targetAccount, movedDeviceCount = guestDeviceCount)
+    }
+
+    /** Sends an email verification code (`codeType = 1`) for upgrading the active guest account in place. */
+    suspend fun sendGuestUpgradeCode(email: String) = withContext(NonCancellable) {
+        val saved = checkNotNull(store.loadTuyaAccount()) { "No temporary account to upgrade" }
+        check(saved.kind == TuyaAccountKind.TEMPORARY) { "Active account is already registered" }
+        val guestJson = checkNotNull(store.loadTuyaUserJson()) { "Saved temporary account has no guest session" }
+        restoreUserSession(guestJson)
+        val regionCode = checkNotNull(ThingHomeSdk.getUserInstance().user) { "No signed-in guest user" }.domain?.regionCode.orEmpty()
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getUserInstance().sendVerifyCodeWithUserName(
                 email,
-                "",
-                countryCode,
+                regionCode,
+                saved.account.countryCode,
                 REGISTER_CODE_TYPE,
                 object : IResultCallback {
                     override fun onSuccess() = cont.resume(Unit)
@@ -142,19 +226,37 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         }
     }
 
-    /** Replaces the locale-guessed country code of accounts saved before codes were stored per account. */
-    suspend fun confirmGuessedRegions() = regionLock.withLock {
-        for (saved in savedAccounts()) {
-            if (!store.isRegionGuessed(saved.kind)) continue
-            val confirmed = signInExisting(saved.account.uid, saved.account.password)
-            when (saved.kind) {
-                TuyaAccountKind.TEMPORARY -> store.saveGeneratedTuyaAccount(confirmed, store.loadTuyaUserJson())
-                TuyaAccountKind.USER -> store.saveCameraAccount(confirmed)
-            }
+    /** Upgrades the active temporary guest account in place to a permanent email/password account, keeping all devices. */
+    suspend fun upgradeGuestToEmail(email: String, password: String, code: String): TuyaAccount = withContext(NonCancellable) {
+        val saved = checkNotNull(store.loadTuyaAccount()) { "No temporary account to upgrade" }
+        check(saved.kind == TuyaAccountKind.TEMPORARY) { "Active account is already registered" }
+        val guestJson = checkNotNull(store.loadTuyaUserJson()) { "Saved temporary account has no guest session" }
+        restoreUserSession(guestJson)
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getUserInstance().touristBindWithUserName(
+                saved.account.countryCode,
+                email,
+                code,
+                password,
+                object : IBooleanCallback {
+                    override fun onSuccess() = cont.resume(Unit)
+                    override fun onError(errCode: String, error: String) =
+                        cont.resumeWithException(TuyaSdkException("Account upgrade", errCode, error))
+                }
+            )
         }
+        clearSessionLocally()
+        val user = loginEmail(saved.account.countryCode, email, password)
+        val permanent = TuyaAccount(
+            uid = email,
+            password = password,
+            countryCode = checkNotNull(user.phoneCode) { "Upgraded Tuya user has no country code" }
+        )
+        store.remapAccountData(saved.account.uid, permanent.uid)
+        store.saveTuyaAccount(SavedTuyaAccount(TuyaAccountKind.USER, permanent))
+        recordDataCenter(permanent)
+        permanent
     }
-
-    fun hasGuessedRegions(): Boolean = savedAccounts().any { store.isRegionGuessed(it.kind) }
 
     // Called right after `account` signed in, so the SDK's current user is that account. The login response
     // carries a domain only sometimes (the SDK itself copies it only when present), so its absence records nothing.
@@ -168,10 +270,7 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         val user = ThingHomeSdk.getUserInstance()
         val activeUid = if (user.isLogin) checkNotNull(user.user) { "Signed-in Tuya session has no user" }.uid else null
         if (lastSignedInTuyaUid == saved.account.uid || activeUid == saved.account.uid) clearSessionLocally()
-        when (saved.kind) {
-            TuyaAccountKind.TEMPORARY -> store.deleteGeneratedTuyaAccount(saved.account.uid)
-            TuyaAccountKind.USER -> store.deleteCameraAccount(saved.account.uid)
-        }
+        store.deleteTuyaAccount(saved.account.uid)
     }
 
     suspend fun listDevices(account: TuyaAccount, forceRefresh: Boolean = false): List<TuyaManagedDevice> {
@@ -226,25 +325,16 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         }
     }
 
-    // Every caller signs in to a saved account. It is read back from storage because confirming a guessed
-    // region rewrites its country code, and a caller's older copy would sign in to the wrong data center.
     suspend fun signIn(requested: TuyaAccount, forceRefresh: Boolean = false) {
-        confirmGuessedRegions()
-        val saved = savedAccounts().single { it.account.uid == requested.uid }
+        val saved = checkNotNull(savedAccount()) { "No Tuya account saved" }
+        check(saved.account.uid == requested.uid) { "Requested account ${requested.uid} is not the saved account" }
         val account = saved.account
         val user = ThingHomeSdk.getUserInstance()
         if (!forceRefresh && user.isLogin && lastSignedInTuyaUid == account.uid) return
         if (saved.kind == TuyaAccountKind.TEMPORARY) {
-            val userJson = store.loadTuyaUserJson()
-            if (userJson != null) {
-                restoreGuestSession(userJson)
-                lastSignedInTuyaUid = account.uid
-                recordDataCenter(account)
-                return
-            }
-            // Legacy temporary accounts created before guest sessions keep a uid and password.
-            clearSessionLocally()
-            loginUid(account.countryCode, account.uid, account.password)
+            val userJson = checkNotNull(store.loadTuyaUserJson()) { "Saved temporary account has no guest session" }
+            restoreUserSession(userJson)
+            lastSignedInTuyaUid = account.uid
             recordDataCenter(account)
             return
         }
@@ -260,7 +350,7 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         try {
             loadDeviceFromHomes(deviceId)
         } catch (e: TuyaSdkException) {
-            if (forceRefresh || !shouldRetryWithFreshLogin(account, e.code)) throw e
+            if (forceRefresh || !shouldRetryWithFreshLogin(e.code)) throw e
             signIn(account, forceRefresh = true)
             loadDeviceFromHomes(deviceId)
         }
@@ -271,16 +361,15 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
         try {
             action()
         } catch (e: TuyaSdkException) {
-            if (!shouldRetryWithFreshLogin(account, e.code)) throw e
+            if (!shouldRetryWithFreshLogin(e.code)) throw e
             ensureDeviceLoaded(account, deviceId, forceRefresh = true)
             action()
         }
     }
 
-    private fun shouldRetryWithFreshLogin(account: TuyaAccount, code: String): Boolean {
+    private fun shouldRetryWithFreshLogin(code: String): Boolean {
         if (code != "102" && !isSessionExpiredError(code)) return false
-        val saved = savedAccounts().single { it.account.uid == account.uid }
-        return saved.kind != TuyaAccountKind.TEMPORARY || store.loadTuyaUserJson() == null
+        return savedAccount()?.kind == TuyaAccountKind.USER
     }
 
     private suspend fun loadDeviceFromHomes(deviceId: String) {
@@ -307,23 +396,6 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
             }
         }
 
-    private suspend fun loginUid(countryCode: String, uid: String, password: String): User =
-        withContext(NonCancellable) {
-            suspendCancellableCoroutine { cont ->
-                ThingHomeSdk.getUserInstance().loginWithUid(
-                    countryCode, uid, password,
-                    object : ILoginCallback {
-                        override fun onSuccess(user: User) {
-                            lastSignedInTuyaUid = uid
-                            cont.resume(user)
-                        }
-                        override fun onError(code: String, error: String) =
-                            cont.resumeWithException(TuyaSdkException("Tuya account sign-in", code, error))
-                    }
-                )
-            }
-        }
-
     private suspend fun homes(): List<HomeBean> = withContext(NonCancellable) {
         suspendCancellableCoroutine { cont ->
             ThingHomeSdk.getHomeManagerInstance().queryHomeList(object : IThingGetHomeListCallback {
@@ -340,6 +412,57 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                 override fun onSuccess(home: HomeBean) = cont.resume(home)
                 override fun onError(code: String, error: String) =
                     cont.resumeWithException(TuyaSdkException("Home detail", code, error))
+            })
+        }
+    }
+
+    private suspend fun getInvitationCode(homeId: Long): String = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getMemberInstance().getInvitationMessage(homeId, object : IThingDataCallback<InviteMessageBean> {
+                override fun onSuccess(result: InviteMessageBean) =
+                    cont.resume(checkNotNull(result.invitationCode) { "Home invitation has no code" })
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Create home invite", code, error))
+            })
+        }
+    }
+
+    private suspend fun joinHomeByInviteCode(code: String) = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getHomeManagerInstance().joinHomeByInviteCode(code, object : IResultCallback {
+                override fun onSuccess() = cont.resume(Unit)
+                override fun onError(errCode: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Join temporary home", errCode, error))
+            })
+        }
+    }
+
+    private suspend fun queryMemberList(homeId: Long): List<MemberBean> = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getMemberInstance().queryMemberList(homeId, object : IThingGetMemberListCallback {
+                override fun onSuccess(members: List<MemberBean>) = cont.resume(members)
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Home members", code, error))
+            })
+        }
+    }
+
+    private suspend fun transferOwner(homeId: Long, memberId: Long) = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getMemberInstance().transferOwner(homeId, memberId, object : IResultCallback {
+                override fun onSuccess() = cont.resume(Unit)
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Transfer home ownership", code, error))
+            })
+        }
+    }
+
+    private suspend fun removeMember(memberId: Long) = withContext(NonCancellable) {
+        suspendCancellableCoroutine { cont ->
+            ThingHomeSdk.getMemberInstance().removeMember(memberId, object : IResultCallback {
+                override fun onSuccess() = cont.resume(Unit)
+                override fun onError(code: String, error: String) =
+                    cont.resumeWithException(TuyaSdkException("Leave temporary home", code, error))
             })
         }
     }

@@ -43,7 +43,7 @@ fun SettingsScreen(state: OnboardingUiState, viewModel: OnboardingViewModel, dev
             }
             HomeAssistantActions(state, viewModel, if (state.settings.homeAssistantConfigured) "Save and test" else "Save")
         }
-        AccountsCard(devicesViewModel)
+        AccountsCard(devicesViewModel, onOpenAccountUpgrade = viewModel::openAccountUpgradeDialog)
         SettingsFileCard(devicesViewModel, importEnabled = !state.busy, onImported = viewModel::reloadSettings)
     }
 }
@@ -56,7 +56,7 @@ private fun SettingsFileCard(viewModel: MyDevicesViewModel, importEnabled: Boole
     val working = state.exportingBackup || state.importing
     HaCard(title = "Export / import settings") {
         CardText("Manage the same devices from another phone or tablet: export the settings here, then import the file there. " +
-            "It holds Tuya accounts, Home Assistant, Wi-Fi, device and camera settings.")
+            "It holds your Tuya account, Home Assistant, Wi-Fi, device and camera settings.")
         CardText("Usernames stay readable; passwords, tokens and stream URLs are encrypted with a passphrase you choose, " +
             "or with a key built into the app if you leave it empty.")
         if (state.exportingBackup) StatusLine("Encrypting settings…", busy = true)
@@ -83,7 +83,7 @@ private fun SettingsFileCard(viewModel: MyDevicesViewModel, importEnabled: Boole
             title = { Text("Import settings?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Home Assistant, Wi-Fi and the Tuya accounts in this file replace the ones saved on this device.")
+                    Text("Home Assistant, Wi-Fi and the Tuya account in this file replace the ones saved on this device.")
                     if (state.importNeedsPassphrase) OutlinedTextField(
                         value = state.importPassphrase,
                         onValueChange = viewModel::onImportPassphraseChange,

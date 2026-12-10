@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.emi.tuyeasie.data.SavedTuyaAccount
 import com.emi.tuyeasie.data.TuyaManagedDevice
+import com.emi.tuyeasie.ui.AccountUpgradeDialog
 import com.emi.tuyeasie.ui.AppUpdateViewModel
 import com.emi.tuyeasie.ui.DeviceNameDialog
 import com.emi.tuyeasie.ui.DeviceScreen
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             OnboardingTheme {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
+                val devicesState by myDevicesViewModel.uiState.collectAsStateWithLifecycle()
                 val updateState by updateViewModel.uiState.collectAsStateWithLifecycle()
                 var tab by rememberSaveable { mutableStateOf(Tab.PAIR) }
                 val snackbar = remember { SnackbarHostState() }
@@ -101,6 +103,14 @@ class MainActivity : ComponentActivity() {
                     if (state.permissionRequestVersion > 0) {
                         scanPermissions.launch(requiredScanPermissions())
                         viewModel.onPermissionRequestConsumed()
+                    }
+                }
+                LaunchedEffect(devicesState.account?.saved?.account?.uid) {
+                    viewModel.clearSessionDeviceNames()
+                }
+                LaunchedEffect(devicesState.refreshing) {
+                    if (!devicesState.refreshing && devicesState.account?.error == null) {
+                        viewModel.clearSessionDeviceNames()
                     }
                 }
                 LaunchedEffect(state.notice) {
@@ -129,7 +139,6 @@ class MainActivity : ComponentActivity() {
                             },
                             actions = {
                                 if (tab == Tab.DEVICES) {
-                                    val devicesState by myDevicesViewModel.uiState.collectAsStateWithLifecycle()
                                     IconButton(onClick = myDevicesViewModel::refresh, enabled = !devicesState.refreshing) {
                                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh devices")
                                     }
@@ -145,7 +154,7 @@ class MainActivity : ComponentActivity() {
                                     enabled = !state.pairingActive || entry == tab,
                                     onClick = {
                                         if (entry == Tab.DEVICES && tab != Tab.DEVICES) myDevicesViewModel.refresh()
-                                        if (entry == Tab.SETTINGS && tab != Tab.SETTINGS) myDevicesViewModel.reloadSavedAccounts()
+                                        if (entry == Tab.SETTINGS && tab != Tab.SETTINGS) myDevicesViewModel.reloadSavedAccount()
                                         if (entry == Tab.PAIR && tab != Tab.PAIR) viewModel.ensurePairingSession()
                                         tab = entry
                                     },
@@ -157,7 +166,13 @@ class MainActivity : ComponentActivity() {
                     }
                 ) { padding ->
                     when (tab) {
-                        Tab.PAIR -> PairScreen(state, viewModel, onOpenWifiSettings = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }, padding = padding)
+                        Tab.PAIR -> PairScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            onOpenWifiSettings = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
+                            onAccountChanged = myDevicesViewModel::refresh,
+                            padding = padding
+                        )
                         Tab.DEVICES -> DevicesScreen(
                             viewModel = myDevicesViewModel,
                             configureEnabled = !state.pairingActive,
@@ -173,17 +188,17 @@ class MainActivity : ComponentActivity() {
                     DeviceScreen(
                         state,
                         viewModel,
-                        onOpenSettings = { viewModel.closeDeviceScreen(); myDevicesViewModel.reloadSavedAccounts(); tab = Tab.SETTINGS },
+                        onOpenSettings = { viewModel.closeDeviceScreen(); myDevicesViewModel.reloadSavedAccount(); tab = Tab.SETTINGS },
                         onRename = { name, entityIds -> viewModel.renameDevice(name, entityIds, myDevicesViewModel::refresh) },
                         onUnpair = { unpairFromHomeAssistant = true; pendingUnpair = true }
                     )
                 }
+                AccountUpgradeDialog(state, viewModel, onAccountChanged = myDevicesViewModel::refresh)
                 InstallIntegrationsDialog(state, viewModel)
                 state.namingDevice?.let { device ->
-                    val devicesState by myDevicesViewModel.uiState.collectAsStateWithLifecycle()
                     // The list may already hold this device under the name Tuya gave it.
-                    val taken = devicesState.accounts.flatMap { it.devices.orEmpty() }
-                        .filter { it.deviceId != device.deviceId }.map { it.name } + state.sessionDeviceNames
+                    val taken = (devicesState.account?.devices.orEmpty().associate { it.deviceId to it.name } + state.sessionDeviceNames)
+                        .filterKeys { it != device.deviceId }.values
                     DeviceNameDialog(
                         nextDeviceName(device.name, taken), taken, state.savingDeviceName, state.deviceNameError,
                         viewModel::nameNewDevice, viewModel::keepDeviceName

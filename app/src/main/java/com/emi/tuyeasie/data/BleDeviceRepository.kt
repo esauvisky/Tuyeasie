@@ -14,13 +14,22 @@ data class TuyaBleDevice(
     val productId: String,
     val rssi: Int,
     val scan: ScanDeviceBean,
-    val productName: String? = null
-)
+    val productName: String? = null,
+    val bindLevel: Int? = null
+) {
+    // Smart Life gates guest pairing on bindLevel == 3 (cameras, locks, and other strong-bind devices).
+    val requiresRegisteredAccount: Boolean
+        get() = bindLevel == BIND_LEVEL_REGISTERED_ONLY
+
+    companion object {
+        const val BIND_LEVEL_REGISTERED_ONLY = 3
+    }
+}
 
 class BleDeviceRepository {
     interface Listener {
         fun onDeviceFound(device: TuyaBleDevice)
-        fun onProductInfo(uuid: String, name: String)
+        fun onProductInfo(uuid: String, name: String, bindLevel: Int)
         fun onProductInfoFailed(uuid: String, code: String, message: String)
         fun onScanFinished()
     }
@@ -72,7 +81,7 @@ class BleDeviceRepository {
                 override fun onSuccess(info: ConfigProductInfoBean) {
                     mainHandler.post {
                         if (!closed && scanGeneration == generation) {
-                            listener?.onProductInfo(bean.uuid, info.name)
+                            listener?.onProductInfo(bean.uuid, info.name, info.bindLevel)
                         }
                     }
                 }
