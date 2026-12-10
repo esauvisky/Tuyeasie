@@ -13,18 +13,18 @@ https://github.com/user-attachments/assets/8f3c6d8b-b455-4325-b91d-92f2a32dade3
 ## Quick start (1-minute setup)
 
 1. Install the APK from [GitHub Releases](https://github.com/esauvisky/Tuyeasie/releases/latest).
-2. Finish the 1-minute setup ([watch the video](https://github.com/user-attachments/assets/5b8c5b6d-fb3d-4311-a162-6141abe97b28)): pick your 2.4 GHz Wi-Fi, optionally connect Home Assistant (skip it if you only want local keys), and start with a temporary guest session or an existing Tuya account.
+2. Finish the 1-minute setup ([watch the video](https://github.com/user-attachments/assets/5b8c5b6d-fb3d-4311-a162-6141abe97b28)): pick your 2.4 GHz Wi-Fi, optionally connect Home Assistant (skip it if you only want local keys), and optionally connect an existing Tuya account (if you want your existing paired devices to be handled by Tuyeasie).
 3. Open **Pair**, put the device in pairing mode, and tap it to pair.
-4. Once the device is added, tap **Add** on the integrations you want (or **Install** if Tuya Local or Local Tuya is missing).
+4. Once the device is added, tap **Add** on the integrations you want.
 
-Devices go into Home Assistant through [Tuya Local](https://github.com/make-all/tuya-local) or [Local Tuya](https://github.com/xZetsubou/hass-localtuya); with Home Assistant Marketplace or HACS available, the app installs whichever is missing inline. The phone and Home Assistant must be on the same network. Pairing uses the internet once; after that the device is controlled locally.
+Devices go into Home Assistant through [Tuya Local](https://github.com/make-all/tuya-local) or [Local Tuya](https://github.com/xZetsubou/hass-localtuya). The phone and Home Assistant must be on the same network. You only need an internet connection for the initial pairing. Once that's done, the device is controlled locally and you can cut off its online access.
 
 ## Features
 
 - **No-signup pairing:** Bluetooth and Wi-Fi hotspot onboarding using a background guest session (only asks for a registered account when a strong-bind device like a camera or lock requires one).
-- **Home Assistant is optional:** Leave it blank to just pair devices and copy local keys; connect it and Tuyeasie discovers HA on your LAN.
-- **Tuya Local & Local Tuya:** Recommends the right integration, installs missing ones inline via Home Assistant Marketplace or [HACS](https://hacs.xyz), lets you switch Tuya Local profiles afterwards, and supports Local Tuya IR remotes.
-- **One-tap IP updates:** Spots stale Home Assistant hosts (Tuya Local, ONVIF, Generic Camera) when a device changes IP and updates them in one tap.
+- **Home Assistant is optional:** Leave it blank to just pair devices and copy local keys.
+- **Tuya Local & Local Tuya:** Suggests the best integration for your device and lets you change Tuya Local profiles later if the default one doesn't fit.
+- **IP updates:** Spots stale Home Assistant hosts (Tuya Local, ONVIF, Generic Camera) when a device changes IP and updates them in one tap.
 - **Fast, live discovery:** Probes common ports plus Tuya UDP and ONVIF in seconds, with a full 65k port scan and raw identifiers under **Network and advanced**.
 - **Read and write data points:** Inspect schemas and control booleans, enums, numbers, bitmaps, strings, and raw hex directly.
 - **Built-in GitHub updates:** Checks GitHub Releases on launch, shows the changelog, downloads the APK, and opens Android's installer.
