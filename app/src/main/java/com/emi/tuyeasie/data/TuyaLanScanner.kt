@@ -98,7 +98,7 @@ object TuyaLanScanner {
         }
     }
 
-    private fun decodeBroadcast(data: ByteArray, length: Int, fallbackIp: String?): Pair<String, LanDiscoveryResult>? {
+    internal fun decodeBroadcast(data: ByteArray, length: Int, fallbackIp: String?): Pair<String, LanDiscoveryResult>? {
         if (length < 28) return null
         val prefix = ByteBuffer.wrap(data, 0, 4).int
         val jsonText = when (prefix) {
@@ -146,10 +146,25 @@ object TuyaLanScanner {
             return null
         } ?: return null
         val gwId = json.getString("gwId") ?: return null
-        val ip = json.getString("ip")?.takeIf { it.isNotBlank() } ?: fallbackIp ?: return null
+        // Some Tuya firmware prefixes the JSON "ip" field (e.g. "addr:192.168.178.152") or sends "0.0.0.0";
+        // reject non-IPv4 values and use the UDP packet's source IP instead.
+        val ip = json.getString("ip")?.trim()?.takeIf(::isValidIpv4)
+            ?: fallbackIp?.trim()?.takeIf(::isValidIpv4)
+            ?: return null
         val version = json.getString("version")?.takeIf { it.isNotBlank() }
         val productKey = json.getString("productKey")?.takeIf { it.isNotBlank() }
         val uuid = json.getString("uuid")?.takeIf { it.isNotBlank() }
         return gwId to LanDiscoveryResult(ip, version, productKey, uuid)
+    }
+
+    private fun isValidIpv4(value: String): Boolean {
+        if (value == "0.0.0.0") return false
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { part ->
+            part.isNotEmpty() &&
+                (part.length == 1 || part[0] != '0') &&
+                part.all(Char::isDigit) &&
+                part.toIntOrNull() in 0..255
+        }
     }
 }
