@@ -1213,11 +1213,15 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         var report = base
         var openPorts = base.ip?.let { PortScanner.scanPorts(it, portsToCheck) } ?: emptyList()
         if (!isCurrent()) return
-        // If nothing answered at the saved IP (or LAN metadata is missing), ask Tuya UDP discovery for a fresh address.
-        if (openPorts.isEmpty() || report.protocolVersion == null || report.productKey == null) {
+        // Open ports at an address another device was also saved with may be that device's.
+        val savedIp = base.ip
+        val shared = savedIp != null && withContext(Dispatchers.IO) { store.addressShared(savedIp, deviceId) }
+        // If nothing answered at the saved IP, it is shared, or LAN metadata is missing, ask Tuya UDP discovery for a fresh address.
+        if (openPorts.isEmpty() || shared || report.protocolVersion == null || report.productKey == null) {
             val found = withContext(Dispatchers.IO) { TuyaLanScanner.findDevice(deviceId, timeoutMillis = 3_000) }
             if (!isCurrent()) return
             if (found != null) {
+                withContext(Dispatchers.IO) { store.releaseAddress(found.ip, deviceId) }
                 val ipChanged = found.ip != report.ip
                 report = report.copy(
                     ip = found.ip,
@@ -1548,13 +1552,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         deviceId: String,
         capabilities: DeviceCapabilities,
         savedRecord: OnvifRecord? = store.loadOnvifRecord(deviceId)
-    ): DeviceAddress =
-        addressResolver.resolve(
-            deviceId,
-            capabilities,
-            savedRecord,
-            Credentials.candidates(preferredCredentials(deviceId))
-        )
+    ): DeviceAddress {
+        val credentials = Credentials.candidates(preferredCredentials(deviceId))
+        val address = addressResolver.resolve(deviceId, capabilities, savedRecord, credentials)
+        // A camera's saved ONVIF address is trusted as it is. Once another device was saved with it, look for the camera again.
+        if (address.source != AddressSource.ONVIF_DATA_POINT || !store.addressShared(address.ip, deviceId)) return address
+        return addressResolver.resolve(deviceId, capabilities, null, credentials)
+    }
 
     private fun preferredCredentials(deviceId: String): Credentials? {
         val record = store.loadOnvifRecord(deviceId)
@@ -1594,7 +1598,11 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         scanJob = viewModelScope.launch {
             val preferred = withContext(Dispatchers.IO) { preferredCredentials(deviceId) }
             val candidates = Credentials.candidates(preferred)
-            val previousProfiles = withContext(Dispatchers.IO) { store.loadNetworkReport(deviceId)?.tuyaLocalProfiles }
+            val previousProfiles = withContext(Dispatchers.IO) {
+                // Tuya discovery and ONVIF MAC matching found this device itself, so no other device is at its address.
+                if (address.source != AddressSource.ONVIF_DATA_POINT) store.releaseAddress(address.ip, deviceId)
+                store.loadNetworkReport(deviceId)?.tuyaLocalProfiles
+            }
             if (!isCurrent()) return@launch
 
             // Every mutation of these variables happens on the Main dispatcher inside viewModelScope.

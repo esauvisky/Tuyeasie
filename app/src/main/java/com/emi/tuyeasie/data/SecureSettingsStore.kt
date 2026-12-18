@@ -492,6 +492,28 @@ class SecureSettingsStore(context: Context) {
         check(committed) { "Unable to persist network report" }
     }
 
+    /** The devices other than [deviceId] whose saved report points at [ip]. */
+    private fun otherDevicesAt(ip: String, deviceId: String): List<String> = preferences.all.keys
+        .filter { it.startsWith(KEY_NETWORK_PREFIX) }
+        .map { it.removePrefix(KEY_NETWORK_PREFIX) }
+        .filter { it != deviceId && checkNotNull(loadNetworkReport(it)) { "No network report under its own key for $it" }.ip == ip }
+
+    /** DHCP hands a departed device's address to the next one, so two saved reports can point at the same address. */
+    fun addressShared(ip: String, deviceId: String): Boolean = otherDevicesAt(ip, deviceId).isNotEmpty()
+
+    /**
+     * [deviceId] was found at [ip] by its own ID or MAC, so every other report saved with that address is stale. What
+     * those reports found there belongs to [deviceId]; only what they know about their own device is kept.
+     */
+    fun releaseAddress(ip: String, deviceId: String) {
+        otherDevicesAt(ip, deviceId).forEach { other ->
+            val report = checkNotNull(loadNetworkReport(other)) { "No network report under its own key for $other" }
+            saveNetworkReport(other, report.copy(
+                ip = null, addressSource = null, openPorts = emptyList(), onvif = null, onvifError = null, portScanStreams = emptyList()
+            ))
+        }
+    }
+
     fun loadCachedDeviceIds(): Set<String> = preferences.all.keys
         .filter { it.startsWith(KEY_CAPABILITIES_PREFIX) }
         .map { it.removePrefix(KEY_CAPABILITIES_PREFIX) }
