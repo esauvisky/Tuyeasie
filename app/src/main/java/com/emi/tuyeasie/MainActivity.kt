@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
                             },
                             actions = {
                                 if (tab == Tab.DEVICES) {
-                                    IconButton(onClick = myDevicesViewModel::refresh, enabled = !devicesState.refreshing) {
+                                    IconButton(onClick = myDevicesViewModel::refreshManually, enabled = !devicesState.refreshing) {
                                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh devices")
                                     }
                                 }

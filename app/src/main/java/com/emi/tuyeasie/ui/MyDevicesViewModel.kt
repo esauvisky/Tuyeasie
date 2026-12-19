@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.emi.tuyeasie.data.AddressSource
+import com.emi.tuyeasie.data.DeviceWifi
 import com.emi.tuyeasie.data.PortScanner
 import com.emi.tuyeasie.data.SavedTuyaAccount
 import com.emi.tuyeasie.data.SecureSettingsStore
@@ -15,6 +16,7 @@ import com.emi.tuyeasie.data.SettingsFileException
 import com.emi.tuyeasie.data.TuyaAccountKind
 import com.emi.tuyeasie.data.TuyaAccountRepository
 import com.emi.tuyeasie.data.TuyaLanScanner
+import com.emi.tuyeasie.data.TuyaLanWifi
 import com.emi.tuyeasie.data.TuyaManagedDevice
 import com.emi.tuyeasie.data.TuyaSdkException
 import com.emi.tuyeasie.data.clearSessionLocally
@@ -59,6 +61,18 @@ data class MyDevicesUiState(
     // Devices absent here were never scanned or had no open port, so there is nothing to try.
     val online: Map<String, Boolean> = emptyMap(),
     val unpairingDeviceId: String? = null,
+    // The network each device that can change Wi-Fi reported during the last refresh, by device ID.
+    val deviceWifi: Map<String, DeviceWifi> = emptyMap(),
+    // True once every device was asked after the last refresh; before that, a missing report means nothing yet.
+    val wifiChecked: Boolean = false,
+    // The home Wi-Fi name Settings held when the devices were asked.
+    val homeWifiSsid: String = "",
+    // Devices sent the home Wi-Fi since the last refresh. Ones that cannot report would otherwise be offered again.
+    val wifiSent: Set<String> = emptySet(),
+    // Why each device's last Wi-Fi move failed, by device ID. Saved, and cleared only by a manual refresh.
+    val wifiMoveFailures: Map<String, String> = emptyMap(),
+    // The name of the device being moved to the home Wi-Fi, while a move runs.
+    val movingWifiDevice: String? = null,
     val actionError: String? = null,
     val backupDialogOpen: Boolean = false,
     // Empty means the backup uses the app-wide key instead of a passphrase.
@@ -76,7 +90,19 @@ data class MyDevicesUiState(
     val importing: Boolean = false,
     val importError: String? = null,
     val settingsImported: Boolean = false
-)
+) {
+    /** Devices that reported another Wi-Fi than the one in Settings and accept being moved to it through the cloud. */
+    val wifiMismatches: List<TuyaManagedDevice>
+        get() = account?.devices.orEmpty().filter { it.deviceId !in wifiSent && deviceWifi[it.deviceId]?.differsFrom(homeWifiSsid) == true }
+
+    /**
+     * Devices that did not report their Wi-Fi: no firmware support, offline in the cloud, or the question failed. They
+     * are sent the home Wi-Fi over the local network, even when they are already on it.
+     */
+    val wifiUnknown: List<TuyaManagedDevice>
+        get() = if (!wifiChecked || homeWifiSsid.isBlank()) emptyList()
+        else account?.devices.orEmpty().filter { it.deviceId !in wifiSent && it.deviceId !in deviceWifi }
+}
 
 const val MIN_BACKUP_PASSPHRASE_LENGTH = 8
 // A real device was heard 4.5 s after listening began on one run and 8.3 s on another.
@@ -118,7 +144,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     private val homeAssistantClient = HomeAssistantClient(store)
     private val sdkLock = tuyaSdkLock
     private var refreshJob: Job? = null
-    // What follows a refresh without being part of it: it waits on devices, and refresh() skips while one runs.
+    // What follows a refresh without being part of it: both steps wait on devices, and refresh() skips while one runs.
     private var followUpJob: Job? = null
     private val _uiState = MutableStateFlow(MyDevicesUiState())
     val uiState: StateFlow<MyDevicesUiState> = _uiState.asStateFlow()
@@ -126,6 +152,14 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         // Load cached account/devices without touching ThingHomeSdk so Pair tab keeps its session on startup.
         reloadSavedAccount()
+        _uiState.update { it.copy(wifiMoveFailures = store.loadWifiMoveFailures()) }
+    }
+
+    /** The refresh button: like [refresh], and it also forgets why earlier Wi-Fi moves failed. */
+    fun refreshManually() {
+        store.clearWifiMoveFailures()
+        _uiState.update { it.copy(wifiMoveFailures = emptyMap()) }
+        refresh()
     }
 
     /** Syncs the saved account from storage without touching ThingHomeSdk (e.g. after Pair tab upgrades or resets it). */
@@ -159,6 +193,10 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
                     AccountDevicesState(it, store.loadDataCenter(it.account.uid), loading = true, devices = cached)
                 },
                 refreshing = saved != null,
+                // Asked again below: Settings may hold another Wi-Fi by now.
+                deviceWifi = emptyMap(),
+                wifiChecked = false,
+                wifiSent = emptySet(),
                 actionError = null
             )
         }
@@ -174,7 +212,10 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(refreshing = false) }
             cached.join()
             checkOnline()
-            followUpJob = viewModelScope.launch { findMovedDevices() }
+            followUpJob = viewModelScope.launch {
+                findMovedDevices()
+                checkDeviceWifi(saved)
+            }
         }
     }
 
@@ -223,6 +264,99 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
         // Null when the phone has no network at all.
         val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork) ?: return false
         return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    // One question per device that can answer it, each sent through Tuya's cloud.
+    private suspend fun checkDeviceWifi(saved: SavedTuyaAccount) {
+        val entry = _uiState.value.account ?: return
+        // A failed account shows its cached list; the Tuya SDK holds none of those devices.
+        if (entry.error != null) return
+        val homeSsid = store.loadSettings().homeWifiSsid
+        val reported = mutableMapOf<String, DeviceWifi>()
+        for (device in entry.devices.orEmpty()) {
+            try {
+                val wifi = sdkLock.withLock { repository.deviceWifi(saved.account, device.deviceId) } ?: continue
+                reported[device.deviceId] = wifi
+            } catch (e: TuyaSdkException) {
+                _uiState.update { it.copy(actionError = "${device.name} did not report its Wi-Fi: ${e.message}") }
+            }
+        }
+        _uiState.update { it.copy(deviceWifi = reported, wifiChecked = true, homeWifiSsid = homeSsid) }
+    }
+
+    /**
+     * Sends the home Wi-Fi in Settings to every device not known to be on it, one after the other: through Tuya's cloud
+     * for devices that reported another network, over the local network for devices that could not report one.
+     */
+    fun moveToHomeWifi() {
+        val state = _uiState.value
+        val saved = checkNotNull(state.account) { "No Tuya account is loaded" }.saved
+        val cloud = state.wifiMismatches
+        val lan = state.wifiUnknown
+        check(cloud.isNotEmpty() || lan.isNotEmpty()) { "No device to move" }
+        check(state.movingWifiDevice == null) { "A Wi-Fi move is already running" }
+        val settings = store.loadSettings()
+        check(settings.homeWifiSsid == state.homeWifiSsid) { "The home Wi-Fi changed after the devices were asked" }
+        viewModelScope.launch {
+            for (device in cloud) {
+                _uiState.update { it.copy(movingWifiDevice = device.name) }
+                try {
+                    sdkLock.withLock {
+                        repository.switchDeviceWifi(saved.account, device.deviceId, settings.homeWifiSsid, settings.homeWifiPassword)
+                    }
+                    wifiMoved(device.deviceId)
+                } catch (e: TuyaSdkException) {
+                    wifiMoveFailed(device.deviceId, "Tuya's cloud refused: ${e.message}")
+                }
+            }
+            if (lan.isNotEmpty()) moveOverLan(lan, settings.homeWifiSsid, settings.homeWifiPassword)
+            _uiState.update { it.copy(movingWifiDevice = null) }
+        }
+    }
+
+    private suspend fun moveOverLan(devices: List<TuyaManagedDevice>, ssid: String, password: String) {
+        if (!onLocalNetwork()) {
+            devices.forEach { wifiMoveFailed(it.deviceId, "The phone is not on a local network") }
+            return
+        }
+        _uiState.update { it.copy(movingWifiDevice = "devices on the local network") }
+        // Where each device answers right now; one that stays silent is tried at the address saved at its last scan.
+        val heard = try {
+            withContext(Dispatchers.IO) { TuyaLanScanner.findDevices(devices.map { it.deviceId }.toSet(), MOVED_DEVICE_LISTEN_MILLIS) }
+        } catch (e: IOException) {
+            devices.forEach { wifiMoveFailed(it.deviceId, "Could not listen for devices: ${e.message}") }
+            return
+        }
+        for (device in devices) {
+            _uiState.update { it.copy(movingWifiDevice = device.name) }
+            val report = withContext(Dispatchers.IO) { store.loadNetworkReport(device.deviceId) }
+            val ip = heard[device.deviceId]?.ip ?: report?.ip
+            val version = heard[device.deviceId]?.protocolVersion ?: report?.protocolVersion
+            val failure = when {
+                ip == null -> "No local address known. Open the device to find it"
+                version == null -> "Its local protocol version is unknown. Open the device to scan it"
+                version !in TuyaLanWifi.VERSIONS -> "Local protocol $version can't take a Wi-Fi change"
+                else -> try {
+                    val reply = withContext(Dispatchers.IO) {
+                        TuyaLanWifi.send(ip, version, device.activated.localKey, ssid, password)
+                    }
+                    if (reply.accepted) null else "It refused the Wi-Fi change" + reply.text.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                } catch (e: IOException) {
+                    "Could not reach it at $ip: ${e.message}"
+                }
+            }
+            if (failure == null) wifiMoved(device.deviceId) else wifiMoveFailed(device.deviceId, failure)
+        }
+    }
+
+    private suspend fun wifiMoved(deviceId: String) {
+        withContext(Dispatchers.IO) { store.clearWifiMoveFailure(deviceId) }
+        _uiState.update { it.copy(wifiSent = it.wifiSent + deviceId, wifiMoveFailures = it.wifiMoveFailures - deviceId) }
+    }
+
+    private suspend fun wifiMoveFailed(deviceId: String, reason: String) {
+        withContext(Dispatchers.IO) { store.saveWifiMoveFailure(deviceId, reason) }
+        _uiState.update { it.copy(wifiMoveFailures = it.wifiMoveFailures + (deviceId to reason)) }
     }
 
     private suspend fun checkOnline() {

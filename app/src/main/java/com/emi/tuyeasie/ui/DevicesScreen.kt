@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,6 +48,7 @@ fun DevicesScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        WifiMismatchCard(state, viewModel)
         HaCard(title = null) {
             state.actionError?.let { InlineError(it) }
             if (state.refreshing) StatusLine("Loading devices…", busy = true)
@@ -58,6 +60,7 @@ fun DevicesScreen(
                     var menuOpen by remember { mutableStateOf(false) }
                     val enabled = configureEnabled && state.unpairingDeviceId == null
                     val online = state.online[device.deviceId]
+                    val wifiFailure = state.wifiMoveFailures[device.deviceId]
                     Box {
                         EntityRow(
                             icon = {
@@ -71,12 +74,14 @@ fun DevicesScreen(
                             title = device.name,
                             state = listOfNotNull(
                                 online?.let { if (it) "Online" else "Offline" },
-                                lanAddress(device.activated.ip)
+                                lanAddress(device.activated.ip),
+                                wifiFailure?.let { "Wi-Fi not moved: $it" }
                             ).joinToString(" · "),
-                            tone = when (online) {
-                                true -> RowTone.OK
-                                false -> RowTone.FAILED
-                                null -> RowTone.NEUTRAL
+                            tone = when {
+                                wifiFailure != null -> RowTone.FAILED
+                                online == true -> RowTone.OK
+                                online == false -> RowTone.FAILED
+                                else -> RowTone.NEUTRAL
                             },
                             enabled = enabled,
                             onClick = { onConfigureDevice(entry.saved, device) },
@@ -112,6 +117,45 @@ fun DevicesScreen(
         }
     }
     state.confirmation?.let { ConfirmationDialog(it, viewModel::confirm, viewModel::toggleUnpairHomeAssistant, viewModel::dismissConfirmation) }
+}
+
+/**
+ * Offers one move to the home Wi-Fi in Settings for every device that reports another network and every device that
+ * cannot report one.
+ */
+@Composable
+private fun WifiMismatchCard(state: MyDevicesUiState, viewModel: MyDevicesViewModel) {
+    val devices = state.wifiMismatches
+    val unknown = state.wifiUnknown
+    val moving = state.movingWifiDevice
+    if (devices.isEmpty() && unknown.isEmpty() && moving == null) return
+    var confirmOpen by remember { mutableStateOf(false) }
+    HaCard(
+        title = "Wi-Fi",
+        actions = {
+            CardAction(
+                "Update Wi-Fi",
+                { confirmOpen = true },
+                enabled = (devices.isNotEmpty() || unknown.isNotEmpty()) && moving == null && state.unpairingDeviceId == null
+            )
+        }
+    ) {
+        if (moving != null) StatusLine("Moving $moving to ${state.homeWifiSsid}…", busy = true)
+        if (devices.isNotEmpty()) CardText("Not on ${state.homeWifiSsid}, the Wi-Fi in Settings:")
+        devices.forEach { device ->
+            EntityRow(
+                icon = { EntityIcon(Icons.Outlined.Wifi, RowTone.NEUTRAL) },
+                title = device.name,
+                state = "On ${checkNotNull(state.deviceWifi[device.deviceId]) { "No Wi-Fi report for ${device.deviceId}" }.ssid}"
+            )
+        }
+        if (unknown.isNotEmpty()) {
+            CardText("Can't tell which Wi-Fi these use, so an update sends them ${state.homeWifiSsid} over the local network: ${unknown.joinToString(", ") { it.name }}")
+        }
+    }
+    if (confirmOpen) {
+        MoveWifiDialog(devices.map { it.name }, state.homeWifiSsid, viewModel::moveToHomeWifi, unknown.map { it.name }) { confirmOpen = false }
+    }
 }
 
 @Composable

@@ -248,16 +248,23 @@ fun LocationOffError(text: String) {
 
 /** Asks before devices are told to leave their Wi-Fi for the home network saved in Settings. */
 @Composable
-fun MoveWifiDialog(deviceNames: List<String>, ssid: String, onMove: () -> Unit, onDismiss: () -> Unit) {
+fun MoveWifiDialog(deviceNames: List<String>, ssid: String, onMove: () -> Unit, unknownWifi: List<String> = emptyList(), onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Move to $ssid?") },
         text = {
-            Text(
-                "${deviceNames.joinToString(", ")} will join the Wi-Fi saved in Settings. Pairing and local key stay, the IP " +
-                    "address usually changes. A device that cannot join may stay offline until it is paired again.",
-                style = MaterialTheme.typography.bodyMedium
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "${(deviceNames + unknownWifi).joinToString(", ")} will join the Wi-Fi saved in Settings. Pairing and local " +
+                        "key stay, the IP address usually changes. A device that cannot join may stay offline until it is paired again.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (unknownWifi.isNotEmpty()) Text(
+                    "${unknownWifi.joinToString(", ")} can't tell which Wi-Fi they use, so they get it over the local network even " +
+                        "if they are already on it, and drop off for about half a minute.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
         },
         confirmButton = { TextButton(onClick = { onDismiss(); onMove() }) { Text("Move") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }

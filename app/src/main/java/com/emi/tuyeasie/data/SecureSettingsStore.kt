@@ -580,6 +580,7 @@ class SecureSettingsStore(context: Context) {
             .remove(KEY_CAPABILITIES_PREFIX + deviceId)
             .remove(KEY_NETWORK_PREFIX + deviceId)
             .remove(KEY_INTEGRATION_PREFIX + deviceId)
+            .remove(KEY_WIFI_MOVE_FAILURE_PREFIX + deviceId)
         preferences.all.keys.filter { it.startsWith("$ONVIF_PREFIX${deviceId}_") }.forEach { editor.remove(it) }
         preferences.all.keys.filter { it.startsWith(KEY_CACHED_DEVICES_PREFIX) }.forEach { key ->
             val raw = preferences.getString(key, null) ?: return@forEach
@@ -592,6 +593,25 @@ class SecureSettingsStore(context: Context) {
             editor.putString(key, kept.toString())
         }
         check(editor.commit()) { "Unable to forget device $deviceId" }
+    }
+
+    /** Why the last Wi-Fi move of each device failed, by device ID. Kept until a manual refresh of the Devices list. */
+    fun loadWifiMoveFailures(): Map<String, String> = preferences.all.keys
+        .filter { it.startsWith(KEY_WIFI_MOVE_FAILURE_PREFIX) }
+        .associate { it.removePrefix(KEY_WIFI_MOVE_FAILURE_PREFIX) to checkNotNull(preferences.getString(it, null)) { "Empty $it" } }
+
+    fun saveWifiMoveFailure(deviceId: String, reason: String) {
+        check(preferences.edit().putString(KEY_WIFI_MOVE_FAILURE_PREFIX + deviceId, reason).commit()) { "Unable to persist the Wi-Fi move of $deviceId" }
+    }
+
+    fun clearWifiMoveFailure(deviceId: String) {
+        check(preferences.edit().remove(KEY_WIFI_MOVE_FAILURE_PREFIX + deviceId).commit()) { "Unable to clear the Wi-Fi move of $deviceId" }
+    }
+
+    fun clearWifiMoveFailures() {
+        val editor = preferences.edit()
+        preferences.all.keys.filter { it.startsWith(KEY_WIFI_MOVE_FAILURE_PREFIX) }.forEach { editor.remove(it) }
+        check(editor.commit()) { "Unable to clear Wi-Fi move failures" }
     }
 
     private fun onvifKey(deviceId: String, field: String) = "${ONVIF_PREFIX}${deviceId}_$field"
@@ -646,6 +666,7 @@ class SecureSettingsStore(context: Context) {
         const val KEY_NETWORK_PREFIX = "network_"
         const val KEY_CACHED_DEVICES_PREFIX = "cached_devices_"
         const val KEY_INTEGRATION_PREFIX = "ha_integrations_"
+        const val KEY_WIFI_MOVE_FAILURE_PREFIX = "wifi_move_failure_"
         const val MAX_ERROR_LENGTH = 1000
     }
 }
