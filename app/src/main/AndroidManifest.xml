@@ -16,8 +16,14 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!--
+        The Tuya SDK treats a process as the app's main one only when its name equals the package name it was given,
+        which is TuyaPackageManager.OFFICIAL_PACKAGE_NAME. In any other process it skips its per-user setup and
+        refuses to open its MQTT link to the cloud.
+    -->
     <application
         android:name=".TuyeasieApplication"
+        android:process="com.tuya.smart"
         android:allowBackup="false"
         android:debuggable="false"
         tools:ignore="HardcodedDebugMode"
