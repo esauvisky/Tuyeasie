@@ -26,7 +26,11 @@ object TuyaLanScanner {
     private val UDP_KEY: ByteArray = MessageDigest.getInstance("MD5")
         .digest("yGAdlopoPVldABfn".toByteArray(Charsets.UTF_8))
 
-    fun findDevice(deviceId: String, timeoutMillis: Int = 8_000): LanDiscoveryResult? {
+    fun findDevice(deviceId: String, timeoutMillis: Int = 8_000): LanDiscoveryResult? =
+        findDevices(setOf(deviceId), timeoutMillis)[deviceId]
+
+    /** Listens until every one of [deviceIds] has announced itself or [timeoutMillis] have passed. Blocking. */
+    fun findDevices(deviceIds: Set<String>, timeoutMillis: Int): Map<String, LanDiscoveryResult> {
         val sockets = listOf(6666, 6667, 7000).mapNotNull { port ->
             try {
                 DatagramSocket(null).apply {
@@ -40,7 +44,8 @@ object TuyaLanScanner {
                 null
             }
         }
-        check(sockets.isNotEmpty()) { "Could not bind any Tuya LAN discovery UDP port (6666, 6667, 7000)" }
+        if (sockets.isEmpty()) throw BindException("Could not bind any Tuya LAN discovery UDP port (6666, 6667, 7000)")
+        val found = mutableMapOf<String, LanDiscoveryResult>()
         try {
             sendDiscoveryProbe()
             val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
@@ -60,12 +65,13 @@ object TuyaLanScanner {
                     }
                     val parsed = decodeBroadcast(packet.data, packet.length, packet.address.hostAddress)
                         ?: continue
-                    if (parsed.first == deviceId) {
-                        return parsed.second
+                    if (parsed.first in deviceIds) {
+                        found[parsed.first] = parsed.second
+                        if (found.size == deviceIds.size) return found
                     }
                 }
             }
-            return null
+            return found
         } finally {
             sockets.forEach { it.close() }
         }

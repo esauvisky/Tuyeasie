@@ -1,9 +1,12 @@
 package com.emi.tuyeasie.ui
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.emi.tuyeasie.data.AddressSource
 import com.emi.tuyeasie.data.PortScanner
 import com.emi.tuyeasie.data.SavedTuyaAccount
 import com.emi.tuyeasie.data.SecureSettingsStore
@@ -11,6 +14,7 @@ import com.emi.tuyeasie.data.SettingsBackup
 import com.emi.tuyeasie.data.SettingsFileException
 import com.emi.tuyeasie.data.TuyaAccountKind
 import com.emi.tuyeasie.data.TuyaAccountRepository
+import com.emi.tuyeasie.data.TuyaLanScanner
 import com.emi.tuyeasie.data.TuyaManagedDevice
 import com.emi.tuyeasie.data.TuyaSdkException
 import com.emi.tuyeasie.data.clearSessionLocally
@@ -75,6 +79,8 @@ data class MyDevicesUiState(
 )
 
 const val MIN_BACKUP_PASSPHRASE_LENGTH = 8
+// A real device was heard 4.5 s after listening began on one run and 8.3 s on another.
+private const val MOVED_DEVICE_LISTEN_MILLIS = 12_000
 
 // Tuya lets several devices share a name, but Home Assistant entries are told apart by it. Numbering follows device ID.
 fun numberedDuplicateNames(devices: List<TuyaManagedDevice>): Map<String, String> {
@@ -112,6 +118,8 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
     private val homeAssistantClient = HomeAssistantClient(store)
     private val sdkLock = tuyaSdkLock
     private var refreshJob: Job? = null
+    // What follows a refresh without being part of it: it waits on devices, and refresh() skips while one runs.
+    private var followUpJob: Job? = null
     private val _uiState = MutableStateFlow(MyDevicesUiState())
     val uiState: StateFlow<MyDevicesUiState> = _uiState.asStateFlow()
 
@@ -157,6 +165,7 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
         if (saved == null) return
         // A newer refresh replaces one still running, so the list never settles on the older answer.
         refreshJob?.cancel()
+        followUpJob?.cancel()
         refreshJob = viewModelScope.launch {
             // The cached list is checked right away; signing in to Tuya takes seconds.
             val cached = launch { checkOnline() }
@@ -165,7 +174,55 @@ class MyDevicesViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(refreshing = false) }
             cached.join()
             checkOnline()
+            followUpJob = viewModelScope.launch { findMovedDevices() }
         }
+    }
+
+    // A device that stopped answering at its saved address may only have been given another one by DHCP. One listen
+    // for Tuya's LAN announcements finds all of them, where opening each device would look for one at a time.
+    private suspend fun findMovedDevices() {
+        if (!onLocalNetwork()) return
+        val state = _uiState.value
+        val candidates = withContext(Dispatchers.IO) {
+            state.account?.devices.orEmpty().map { it.deviceId }
+                .filter { state.online[it] != true && store.loadNetworkReport(it) != null }
+                .toSet()
+        }
+        if (candidates.isEmpty()) return
+        val found = try {
+            withContext(Dispatchers.IO) { TuyaLanScanner.findDevices(candidates, MOVED_DEVICE_LISTEN_MILLIS) }
+        } catch (e: IOException) {
+            _uiState.update { it.copy(actionError = "Could not look for devices at a new address: ${e.message}") }
+            return
+        }
+        for ((id, address) in found) {
+            withContext(Dispatchers.IO) {
+                val report = checkNotNull(store.loadNetworkReport(id)) { "No network report for $id" }
+                store.releaseAddress(address.ip, id)
+                // The ports a device had open go with it to its new address. Probing them again here can collide with
+                // the online check, and most Tuya devices take one local connection at a time. Only a report without
+                // any, as releaseAddress leaves it, is filled in.
+                val openPorts = report.openPorts.ifEmpty { PortScanner.scanPorts(address.ip, PortScanner.QUICK_CHECK_PORTS) }
+                store.saveNetworkReport(id, report.copy(
+                    ip = address.ip,
+                    addressSource = AddressSource.TUYA_LAN,
+                    protocolVersion = address.protocolVersion ?: report.protocolVersion,
+                    productKey = address.productKey ?: report.productKey,
+                    uuid = address.uuid ?: report.uuid,
+                    openPorts = openPorts
+                ))
+            }
+            // It announced itself from that address just now.
+            _uiState.update { it.copy(online = it.online + (id to true)) }
+        }
+    }
+
+    // Tuya's LAN discovery is a broadcast; away from Wi-Fi and Ethernet there is no local network to send it on.
+    private fun onLocalNetwork(): Boolean {
+        val connectivity = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        // Null when the phone has no network at all.
+        val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     private suspend fun checkOnline() {
