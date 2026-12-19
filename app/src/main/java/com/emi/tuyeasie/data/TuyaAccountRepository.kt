@@ -17,6 +17,8 @@ import com.thingclips.smart.interior.api.IThingUserPlugin
 import com.thingclips.smart.interior.callback.ILogoutSuccessListener
 import com.thingclips.smart.sdk.api.IResultCallback
 import com.thingclips.smart.sdk.api.IThingDataCallback
+import com.thingclips.smart.sdk.api.wifibackup.api.bean.CurrentWifiInfoBean
+import com.thingclips.smart.sdk.api.wifibackup.api.bean.SwitchWifiResultBean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.NonCancellable
@@ -330,6 +332,47 @@ class TuyaAccountRepository(context: Context, private val store: SecureSettingsS
                         cont.resumeWithException(TuyaSdkException("Rename device", code, error.orEmpty()))
                 })
             }
+        }
+    }
+
+    /**
+     * The network the device is on. Null when it cannot be asked: its firmware cannot change Wi-Fi networks without
+     * being paired again, or it is offline in Tuya's cloud, which is how the question reaches it.
+     */
+    suspend fun deviceWifi(account: TuyaAccount, deviceId: String): DeviceWifi? {
+        ensureDeviceLoaded(account, deviceId)
+        val bean = checkNotNull(ThingHomeSdk.getDataInstance().getDeviceBean(deviceId)) { "Tuya SDK has no device bean for $deviceId" }
+        if (!DeviceWifi.supported(bean.devAttribute) || !bean.isCloudOnline) return null
+        val manager = ThingHomeSdk.getWifiSwitchManager(deviceId)
+        try {
+            val info = suspendCancellableCoroutine { cont ->
+                manager.getCurrentWifiInfo(object : IThingDataCallback<CurrentWifiInfoBean> {
+                    override fun onSuccess(result: CurrentWifiInfoBean) = cont.resume(result)
+                    override fun onError(code: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Read device Wi-Fi", code, error.orEmpty()))
+                })
+            }
+            return DeviceWifi(info.ssid, info.signal, DeviceWifi.canSwitch(info.network, info.originJSONString))
+        } finally {
+            // The manager listens on the SDK's MQTT channel from the moment it is created.
+            manager.onDestroy()
+        }
+    }
+
+    /** Asks the device to join another Wi-Fi network. It answers through Tuya's cloud, so it has to be online there. */
+    suspend fun switchDeviceWifi(account: TuyaAccount, deviceId: String, ssid: String, password: String) {
+        ensureDeviceLoaded(account, deviceId)
+        val manager = ThingHomeSdk.getWifiSwitchManager(deviceId)
+        try {
+            suspendCancellableCoroutine { cont ->
+                manager.switchToNewWifi(ssid, password, object : IThingDataCallback<SwitchWifiResultBean> {
+                    override fun onSuccess(result: SwitchWifiResultBean) = cont.resume(Unit)
+                    override fun onError(code: String, error: String?) =
+                        cont.resumeWithException(TuyaSdkException("Change device Wi-Fi", code, error.orEmpty()))
+                })
+            }
+        } finally {
+            manager.onDestroy()
         }
     }
 

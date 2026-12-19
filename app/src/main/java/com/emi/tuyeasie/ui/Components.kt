@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -243,6 +244,24 @@ fun LocationOffError(text: String) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
         CardAction("Open Location settings", { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
     }
+}
+
+/** Asks before devices are told to leave their Wi-Fi for the home network saved in Settings. */
+@Composable
+fun MoveWifiDialog(deviceNames: List<String>, ssid: String, onMove: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to $ssid?") },
+        text = {
+            Text(
+                "${deviceNames.joinToString(", ")} will join the Wi-Fi saved in Settings. Pairing and local key stay, the IP " +
+                    "address usually changes. A device that cannot join may stay offline until it is paired again.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        },
+        confirmButton = { TextButton(onClick = { onDismiss(); onMove() }) { Text("Move") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 @Composable

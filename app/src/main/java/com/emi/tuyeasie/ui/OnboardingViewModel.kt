@@ -20,6 +20,7 @@ import com.emi.tuyeasie.data.DeviceAddressException
 import com.emi.tuyeasie.data.DeviceAddressResolver
 import com.emi.tuyeasie.data.DetectedStream
 import com.emi.tuyeasie.data.DeviceCapabilities
+import com.emi.tuyeasie.data.DeviceWifi
 import com.emi.tuyeasie.data.CountryCodeProvider
 import com.emi.tuyeasie.data.Credentials
 import com.emi.tuyeasie.data.HaIntegrationOption
@@ -165,6 +166,9 @@ data class OnboardingUiState(
     val installError: String? = null,
     val manualDataPoints: Map<String, ManualDataPoint> = emptyMap(),
     val dataPointsError: String? = null,
+    // Null until the device has answered, and for one that cannot be asked: no Wi-Fi switching, or offline in the cloud.
+    val deviceWifi: DeviceWifi? = null,
+    val deviceWifiError: String? = null,
     val scanStatus: ScanStatus = ScanStatus.IDLE,
     val scanProgress: String? = null,
     val scanFraction: Float? = null,
@@ -233,6 +237,8 @@ private fun OnboardingUiState.withoutDeviceState() = copy(
     online = null,
     manualDataPoints = emptyMap(),
     dataPointsError = null,
+    deviceWifi = null,
+    deviceWifiError = null,
     onvifProgress = null,
     onvifStatus = OnvifStatus.IDLE,
     onvifError = null,
@@ -1169,6 +1175,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 homeAssistantHosts = emptyMap(),
                 manualDataPoints = capabilities.dataPoints.associate { it.id to ManualDataPoint(it.id, null) },
                 dataPointsError = null,
+                deviceWifi = null,
+                deviceWifiError = null,
                 onvifRecord = existing,
                 onvifStatus = if (existing?.verified == true) OnvifStatus.COMPLETE else OnvifStatus.IDLE,
                 onvifError = if (existing != null && !existing.verified) UNVERIFIED_ONVIF_MESSAGE else null,
@@ -2418,6 +2426,46 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             // DPs the device has never reported are absent from the bean.
             ids.associateWith { id -> values[id] }
         }
+
+    /** Asks the open device which Wi-Fi network it is on, when its firmware can be moved to another one. */
+    fun refreshDeviceWifi() {
+        val device = checkNotNull(current.activatedDevice) { "No device is open" }
+        val account = checkNotNull(deviceAccount) { "No Tuya account owns this device session" }
+        viewModelScope.launch {
+            try {
+                val wifi = withContext(Dispatchers.IO) { sdkLock.withLock { accountRepository.deviceWifi(account, device.deviceId) } }
+                update { if (activatedDevice?.deviceId == device.deviceId) copy(deviceWifi = wifi, deviceWifiError = null) else this }
+            } catch (e: TuyaSdkException) {
+                update { if (activatedDevice?.deviceId == device.deviceId) copy(deviceWifi = null, deviceWifiError = e.message) else this }
+            }
+        }
+    }
+
+    /** Moves the open device to the home Wi-Fi saved in Settings. It keeps its pairing and local key. */
+    fun moveDeviceToHomeWifi() {
+        val device = checkNotNull(current.activatedDevice) { "No device is open" }
+        val ssid = current.settings.homeWifiSsid
+        val password = current.settings.homeWifiPassword
+        check(checkNotNull(current.deviceWifi) { "${device.deviceId} has not reported its Wi-Fi" }.differsFrom(ssid)) {
+            "${device.deviceId} cannot be moved to $ssid"
+        }
+        val account = checkNotNull(deviceAccount) { "No Tuya account owns this device session" }
+        beginMutation(device.deviceId, null, "Moving to $ssid…")
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { sdkLock.withLock { accountRepository.switchDeviceWifi(account, device.deviceId, ssid, password) } }
+                update {
+                    // What the device reported is its old network now; it answers again once it is back online.
+                    val open = if (activatedDevice?.deviceId == device.deviceId) copy(deviceWifi = null, deviceWifiError = null) else this
+                    open.copy(notice = "${device.name} is joining $ssid. Refresh once it is back online to find its new address.")
+                }
+            } catch (e: TuyaSdkException) {
+                update { copy(notice = "Moving to $ssid failed: ${e.message}") }
+            } finally {
+                endMutation()
+            }
+        }
+    }
 
     /** Renames the device in Tuya, then every Home Assistant entry and device made for it. */
     fun renameDevice(name: String, renameEntityIds: Boolean, onRenamed: () -> Unit) {

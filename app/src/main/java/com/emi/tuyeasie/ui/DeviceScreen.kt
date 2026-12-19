@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -62,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -264,6 +266,7 @@ private fun NetworkDetailsScreen(state: OnboardingUiState, viewModel: Onboarding
     val device = checkNotNull(state.activatedDevice) { "Network details without a device" }
     val bar = LocalHaBar.current
     BackHandler(onBack = onBack)
+    LaunchedEffect(device.deviceId) { viewModel.refreshDeviceWifi() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -282,6 +285,7 @@ private fun NetworkDetailsScreen(state: OnboardingUiState, viewModel: Onboarding
     ) { padding ->
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             NetworkCard(state, viewModel)
+            WifiCard(state, viewModel)
             IdentifiersCard(state, viewModel)
             CameraCard(state, viewModel)
         }
@@ -641,6 +645,35 @@ private fun NetworkCard(state: OnboardingUiState, viewModel: OnboardingViewModel
             )
         }
     }
+}
+
+/** Shown only for a device that reports its Wi-Fi, which takes firmware that can change networks without re-pairing. */
+@Composable
+private fun WifiCard(state: OnboardingUiState, viewModel: OnboardingViewModel) {
+    val device = checkNotNull(state.activatedDevice) { "Wi-Fi card without a device" }
+    val wifi = state.deviceWifi
+    val error = state.deviceWifiError
+    if (wifi == null && error == null) return
+    val homeSsid = state.settings.homeWifiSsid
+    val movable = wifi?.differsFrom(homeSsid) == true
+    var confirmOpen by remember(device.deviceId) { mutableStateOf(false) }
+    HaCard(
+        title = "Wi-Fi",
+        actions = { if (movable) CardAction("Update Wi-Fi", { confirmOpen = true }, enabled = state.mutation == null) }
+    ) {
+        val mutation = state.mutation
+        if (mutation != null && mutation.deviceId == device.deviceId && mutation.integrationKey == null) StatusLine(mutation.progress, busy = true)
+        error?.let { InlineError(it) }
+        if (wifi != null) {
+            EntityRow(
+                icon = { EntityIcon(Icons.Outlined.Wifi, RowTone.NEUTRAL) },
+                title = wifi.ssid?.takeIf { it.isNotBlank() } ?: "No Wi-Fi name reported",
+                state = "Signal ${wifi.signal} dBm"
+            )
+            if (movable) CardText("Settings has $homeSsid as the home Wi-Fi.")
+        }
+    }
+    if (confirmOpen && movable) MoveWifiDialog(listOf(device.name), homeSsid, viewModel::moveDeviceToHomeWifi) { confirmOpen = false }
 }
 
 @Composable

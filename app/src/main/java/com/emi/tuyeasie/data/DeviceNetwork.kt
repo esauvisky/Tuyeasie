@@ -53,6 +53,34 @@ data class DeviceCapabilities(
         )
     }
 }
+
+/** The network a device says it is on. Only firmware that can change Wi-Fi networks without being paired again answers. */
+data class DeviceWifi(
+    val ssid: String?,
+    val signal: Int,
+    val canSwitch: Boolean
+) {
+    /** True when the device is on a named Wi-Fi other than [homeSsid], the one saved in Settings, and can be moved to it. */
+    fun differsFrom(homeSsid: String): Boolean =
+        canSwitch && homeSsid.isNotBlank() && !ssid.isNullOrBlank() && ssid != homeSsid
+
+    companion object {
+        /** Bit 12 of `DeviceBean.devAttribute`: the firmware answers Wi-Fi info and Wi-Fi switch requests. */
+        fun supported(devAttribute: Long): Boolean = devAttribute and 0x1000L != 0L
+
+        /**
+         * Whether the device accepts a new network, read from its Wi-Fi info answer the way Tuya's own device kit does:
+         * always when [network] is 0, otherwise when bit 1 of the answer's `flags` is set.
+         */
+        fun canSwitch(network: Int, infoJson: String): Boolean {
+            if (network == 0) return true
+            // An answer can come without flags (a real one with network 0 did); Tuya's kit reads that as "no".
+            val flags = com.alibaba.fastjson.JSON.parseObject(infoJson).getInteger("flags") ?: return false
+            return flags and 2 != 0
+        }
+    }
+}
+
 enum class IntegrationStatus { AVAILABLE, ADDED, FAILED }
 
 object IntegrationKeys {
